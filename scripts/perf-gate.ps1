@@ -26,11 +26,16 @@ param(
     [int]$MaxGdiDrift = 0,
     [int]$MaxLoadedDlls = 32,
     [switch]$StopExisting,
-    [switch]$SkipRuntime
+    [switch]$SkipRuntime,
+    [switch]$RuntimeOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ($SkipRuntime -and $RuntimeOnly) {
+    throw "Cannot specify both -SkipRuntime and -RuntimeOnly."
+}
 
 $rows = New-Object System.Collections.Generic.List[object]
 $failures = New-Object System.Collections.Generic.List[string]
@@ -192,6 +197,7 @@ $forbiddenCrates = @(
 # ==============================================================================
 
 $cargoVersion = ""
+if (-not $RuntimeOnly) {
 if (Test-Path $cargoTomlPath) {
     $cargoContent = Get-Content -Path $cargoTomlPath -Raw
     if ($cargoContent -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
@@ -240,6 +246,7 @@ if ($cargoVersion -and (Test-Path $rcPath)) {
         -Passed $false `
         -FailureMessage "assets/pillmon.rc not found."
 }
+}
 
 $resolvedExe = $null
 if (Test-Path $ExePath) {
@@ -252,6 +259,7 @@ Add-Check `
     -Passed ([bool]$resolvedExe) `
     -FailureMessage "Binary not found at '$ExePath'."
 
+if (-not $RuntimeOnly) {
 if ($resolvedExe) {
     $exeItem = Get-Item $resolvedExe
     $exeKB = [math]::Round($exeItem.Length / 1KB, 1)
@@ -308,6 +316,7 @@ if (Test-Path $cargoLockPath) {
         -Threshold "present & clean" `
         -Passed $false `
         -FailureMessage "Cargo.lock not found at '$cargoLockPath'."
+}
 }
 
 # ==============================================================================
@@ -437,8 +446,16 @@ public static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
 # Summary Output (stdout + GitHub Step Summary)
 # ==============================================================================
 
+$heading = if ($SkipRuntime) {
+    "### pillmon Performance Gate — Static Audit"
+} elseif ($RuntimeOnly) {
+    "### pillmon Performance Gate — Runtime Soak"
+} else {
+    "### pillmon Performance Gate Report"
+}
+
 $sb = New-Object System.Text.StringBuilder
-[void]$sb.AppendLine("### pillmon Performance Gate Report")
+[void]$sb.AppendLine($heading)
 [void]$sb.AppendLine("")
 [void]$sb.AppendLine("- **OS:** ``$osCaption`` ($cpuCores logical cores)")
 [void]$sb.AppendLine("- **Binary:** ``$ExePath``")

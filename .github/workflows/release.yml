@@ -79,23 +79,23 @@ jobs:
           windres --version | Select-Object -First 1
           objdump --version | Select-Object -First 1
 
-      - name: Install Rust toolchain (GNU)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (GNU host)
+        uses: dtolnay/rust-toolchain@master
         with:
-          targets: x86_64-pc-windows-gnu
+          toolchain: stable-x86_64-pc-windows-gnu
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts (release GNU)
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-gnu
+          key: release-gnu-host
 
       - name: Verify formatting, lint, tests & build
         run: |
           cargo fmt --all -- --check
-          cargo clippy --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings
-          cargo test --target x86_64-pc-windows-gnu --locked
-          cargo build --target x86_64-pc-windows-gnu --release --locked
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          cargo build --release --locked
 
       - name: Exclude workspace from Windows Defender
         shell: pwsh
@@ -108,7 +108,7 @@ jobs:
 
       - name: Run 3-tier Performance Gate (with tag sync check)
         shell: pwsh
-        run: .\scripts\perf-gate.ps1 -ExePath ".\target\x86_64-pc-windows-gnu\release\pillmon.exe" -ExpectedTag "${{ steps.meta.outputs.tag }}" -StopExisting
+        run: .\scripts\perf-gate.ps1 -ExePath ".\target\release\pillmon.exe" -ExpectedTag "${{ steps.meta.outputs.tag }}" -StopExisting
 
       - name: Stage release artifacts & SHA-256 checksums
         id: stage
@@ -119,7 +119,7 @@ jobs:
           $pkg = "staging"
           New-Item -ItemType Directory -Force -Path $dist, $pkg | Out-Null
 
-          $srcExe = "target\x86_64-pc-windows-gnu\release\pillmon.exe"
+          $srcExe = "target\release\pillmon.exe"
           $outExe = "$dist\pillmon-$tag-x86_64-windows.exe"
           $outZip = "$dist\pillmon-$tag-x86_64-windows.zip"
 

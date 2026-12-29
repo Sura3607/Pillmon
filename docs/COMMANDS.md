@@ -84,6 +84,9 @@ Run the same 3-tier Performance Gate used in CI (static binary/import/dependency
 
 # Instant static-only check (no process launch)
 .\scripts\perf-gate.ps1 -SkipRuntime
+
+# Runtime soak only (warmup + 15s live metrics)
+.\scripts\perf-gate.ps1 -RuntimeOnly -StopExisting
 ```
 
 Optional tag check (used by release builds):
@@ -93,7 +96,7 @@ Optional tag check (used by release builds):
 ```
 
 **GitHub Actions workflows:**
-- **`.github/workflows/ci.yml`** (**active**): Runs on push/PR to `main` and manual dispatch.
-  - `ci-gnu`: `cargo fmt`, `clippy -D warnings`, `cargo test --locked`, `cargo build --release --locked`, and `scripts/perf-gate.ps1` (posts results table to GitHub Step Summary and fails on regression).
-  - `check-msvc`: Compiles and runs unit tests on `x86_64-pc-windows-msvc` (with `ilammy/msvc-dev-cmd` providing `rc.exe`).
+- **`.github/workflows/ci.yml`** (**active**): Runs on push/PR to `main` and manual dispatch as separate DAG jobs:
+  - Parallel roots: `Lint & Format` (`cargo fmt`, `clippy -D warnings`), `Build (Release GNU)` (`cargo build --release --locked`, uploads binary), and `Compat Check (MSVC)` (`cargo test --target x86_64-pc-windows-msvc --locked`).
+  - Dependent chain: `Unit Tests (GNU)` (`needs: build`) → `Perf Gate — Static Audit` and `Perf Gate — Runtime Soak` (`needs: [build, test-gnu]`, matrix).
 - **`.github/workflows/release.yml`** (**manual-only**, `workflow_dispatch`): Not triggered on tag push yet (uncomment the `push.tags` block in the file to activate). Builds `.exe`, portable `.zip`, `SHA256SUMS.txt`, Sigstore build provenance attestation, and publishes a GitHub Release using `releases/vX.Y.Z.md` when present. Includes inactive `if: false` stubs for Scoop and WinGet.

@@ -18,16 +18,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  ci-gnu:
-    name: Build, Test & Perf Gate (GNU)
+  build:
+    name: Build (Release GNU)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure MinGW tools (windres, objdump) are on PATH
+      - name: Ensure MinGW tools (windres) are on PATH
         shell: pwsh
         run: |
           $candidates = @(
@@ -39,50 +39,72 @@ jobs:
           if (-not $found) {
             throw "Could not find windres.exe in any expected MinGW directory."
           }
-          Write-Host "Using MinGW bin: $found"
           Add-Content -Path $env:GITHUB_PATH -Value $found
-          $env:PATH = "$found;$env:PATH"
-          windres --version | Select-Object -First 1
-          objdump --version | Select-Object -First 1
 
-      - name: Install Rust toolchain (GNU)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (GNU host)
+        uses: dtolnay/rust-toolchain@master
         with:
-          targets: x86_64-pc-windows-gnu
-          components: rustfmt, clippy
+          toolchain: stable-x86_64-pc-windows-gnu
 
-      - name: Cache Cargo artifacts (GNU)
+      - name: Cache Cargo artifacts (build GNU)
         uses: Swatinem/rust-cache@v2
         with:
-          key: gnu
+          key: build-gnu-host
+
+      - name: Build release binary
+        run: |
+          rustc -vV
+          cargo build --release --locked
+
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: pillmon-release-gnu
+          path: target/release/pillmon.exe
+          retention-days: 1
+
+  lint:
+    name: Lint & Format
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure MinGW tools (windres) are on PATH
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\msys64\ucrt64\bin",
+            "C:\msys64\mingw64\bin",
+            "C:\mingw64\bin"
+          )
+          $found = $candidates | Where-Object { Test-Path (Join-Path $_ "windres.exe") } | Select-Object -First 1
+          if (-not $found) {
+            throw "Could not find windres.exe in any expected MinGW directory."
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $found
+
+      - name: Install Rust toolchain (GNU host)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts (lint GNU)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lint-gnu-host
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Run unit tests
-        run: cargo test --target x86_64-pc-windows-gnu --locked -- --nocapture
-
-      - name: Build release binary
-        run: cargo build --target x86_64-pc-windows-gnu --release --locked
-
-      - name: Exclude workspace from Windows Defender
-        shell: pwsh
-        run: |
-          try {
-            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE
-          } catch {
-            Write-Warning "Could not add Defender exclusion: $_"
-          }
-
-      - name: Run 3-tier Performance Gate
-        shell: pwsh
-        run: .\scripts\perf-gate.ps1 -ExePath ".\target\x86_64-pc-windows-gnu\release\pillmon.exe" -StopExisting
-
-  check-msvc:
-    name: Compile & Test Check (MSVC)
+  compat-msvc:
+    name: Compat Check (MSVC)
     runs-on: windows-latest
     timeout-minutes: 15
 
@@ -105,3 +127,97 @@ jobs:
 
       - name: Compile and run unit tests (MSVC)
         run: cargo test --target x86_64-pc-windows-msvc --locked
+
+  test-gnu:
+    name: Unit Tests (GNU)
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure MinGW tools (windres) are on PATH
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\msys64\ucrt64\bin",
+            "C:\msys64\mingw64\bin",
+            "C:\mingw64\bin"
+          )
+          $found = $candidates | Where-Object { Test-Path (Join-Path $_ "windres.exe") } | Select-Object -First 1
+          if (-not $found) {
+            throw "Could not find windres.exe in any expected MinGW directory."
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $found
+
+      - name: Install Rust toolchain (GNU host)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Cache Cargo artifacts (test GNU)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-gnu-host
+
+      - name: Run unit tests
+        run: |
+          rustc -vV
+          cargo test --locked -- --nocapture
+
+  perf-gate:
+    name: Perf Gate — ${{ matrix.gate }}
+    needs: [build, test-gnu]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ['Static Audit', 'Runtime Soak']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: pillmon-release-gnu
+          path: dist-ci
+
+      - name: Ensure MinGW tools (objdump) are on PATH
+        if: matrix.gate == 'Static Audit'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\msys64\ucrt64\bin",
+            "C:\msys64\mingw64\bin",
+            "C:\mingw64\bin"
+          )
+          $found = $candidates | Where-Object { Test-Path (Join-Path $_ "objdump.exe") } | Select-Object -First 1
+          if (-not $found) {
+            throw "Could not find objdump.exe in any expected MinGW directory."
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $found
+
+      - name: Run Static Audit
+        if: matrix.gate == 'Static Audit'
+        shell: pwsh
+        run: .\scripts\perf-gate.ps1 -ExePath ".\dist-ci\pillmon.exe" -SkipRuntime
+
+      - name: Exclude workspace from Windows Defender
+        if: matrix.gate == 'Runtime Soak'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE
+          } catch {
+            Write-Warning "Could not add Defender exclusion: $_"
+          }
+
+      - name: Run Runtime Soak
+        if: matrix.gate == 'Runtime Soak'
+        shell: pwsh
+        run: .\scripts\perf-gate.ps1 -ExePath ".\dist-ci\pillmon.exe" -RuntimeOnly -StopExisting
