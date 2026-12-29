@@ -168,7 +168,6 @@ $forbiddenStaticDlls = @(
 )
 
 $forbiddenRuntimeDlls = @(
-    "shell32.dll",
     "iphlpapi.dll",
     "psapi.dll",
     "windowscodecs.dll",

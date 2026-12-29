@@ -20,17 +20,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowLongW,
-    GetWindowRect, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, GWL_STYLE, IDC_ARROW,
-    IDC_SIZEALL, IDYES, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
-    MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION,
-    WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_THICKFRAME,
+    GetWindowRect, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
+    GWLP_USERDATA, GWL_STYLE, IDC_ARROW, IDC_SIZEALL, IDYES, MA_NOACTIVATE, MB_ICONINFORMATION,
+    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CONTEXTMENU, WM_CREATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
 const QUNS_BUSY: i32 = 2;
@@ -133,6 +133,7 @@ use super::layout::{
     monitor_work_area_for_point, primary_monitor_center, scale_px, AnchorPosition, MonitorBounds,
     PillConfig,
 };
+use super::tray::{TrayIcon, WM_APP_TRAY_ICON};
 use super::win32_raii::OwnedMenu;
 
 const CLASS_NAME: PCWSTR = w!("PillmonWindowClass");
@@ -180,6 +181,7 @@ const CMD_TOGGLE_VERTICAL: usize = 1002;
 const CMD_TOGGLE_LOCK: usize = 1003;
 const CMD_TOGGLE_STARTUP: usize = 1004;
 const CMD_CHECK_UPDATE: usize = 1005;
+const CMD_TOGGLE_HIDE: usize = 1006;
 const CMD_SNAP_BASE: usize = 1100;
 const CMD_MODULE_BASE: usize = 1200;
 
@@ -236,6 +238,8 @@ struct AppState {
     snapshot: SystemSnapshot,
     media_bridge: MediaBridge,
     update_bridge: UpdateBridge,
+    tray: TrayIcon,
+    taskbar_created_msg: u32,
     modules: Vec<Box<dyn PanelModule>>,
     active_idx: usize,
     cpu_fast_pending: bool,
@@ -266,6 +270,14 @@ struct AppState {
 impl AppState {
     fn new(hwnd: HWND) -> Self {
         let cfg = PillConfig::load_config();
+        let hicon = unsafe {
+            GetModuleHandleW(None)
+                .ok()
+                .and_then(|h| LoadIconW(h, PCWSTR(core::ptr::without_provenance(1))).ok())
+                .unwrap_or_default()
+        };
+        let tray = TrayIcon::new(hwnd, hicon);
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let monitor_pt = if cfg.has_monitor {
             POINT {
                 x: cfg.monitor_x,
@@ -341,6 +353,8 @@ impl AppState {
             snapshot,
             media_bridge,
             update_bridge: UpdateBridge::new(),
+            tray,
+            taskbar_created_msg,
             modules,
             active_idx,
             cpu_fast_pending: false,
@@ -1149,21 +1163,7 @@ impl AppState {
                 }
             }
             HK_TOGGLE_HIDE => {
-                self.hidden_manual = !self.hidden_manual;
-                if self.hidden_manual {
-                    self.begin_collapse(true);
-                    self.canvas.release_hidden_buffers();
-                    unsafe {
-                        let _ = ShowWindow(self.hwnd, SW_HIDE);
-                    }
-                    Self::trim_working_set();
-                } else {
-                    unsafe {
-                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                    }
-                    self.snapshot = self.metrics.sample();
-                    self.render();
-                }
+                self.toggle_manual_hide();
             }
             HK_MEDIA_PLAY_PAUSE => {
                 self.media_bridge
@@ -1586,6 +1586,24 @@ impl AppState {
         }
     }
 
+    fn toggle_manual_hide(&mut self) {
+        self.hidden_manual = !self.hidden_manual;
+        if self.hidden_manual {
+            self.begin_collapse(true);
+            self.canvas.release_hidden_buffers();
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            Self::trim_working_set();
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.snapshot = self.metrics.sample();
+            self.render();
+        }
+    }
+
     fn show_context_menu(&mut self) {
         let hmenu = match unsafe { CreatePopupMenu() } {
             Ok(m) => OwnedMenu(m),
@@ -1684,6 +1702,12 @@ impl AppState {
             }
 
             let _ = AppendMenuW(hmenu.0, MF_SEPARATOR, 0, None);
+            let hide_label = if self.hidden_manual {
+                w!("Hiện pill")
+            } else {
+                w!("Ẩn pill")
+            };
+            let _ = AppendMenuW(hmenu.0, MF_STRING, CMD_TOGGLE_HIDE, hide_label);
             let avail_tag = self.update_bridge.available_tag();
             let (upd_flags, upd_label) = if self.update_bridge.is_busy() {
                 (
@@ -1719,9 +1743,12 @@ impl AppState {
                 self.hwnd,
                 None,
             );
+            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             let id = cmd.0 as usize;
             if id == CMD_EXIT {
                 PostQuitMessage(0);
+            } else if id == CMD_TOGGLE_HIDE {
+                self.toggle_manual_hide();
             } else if id == CMD_TOGGLE_VERTICAL {
                 self.vertical_on_sides = !self.vertical_on_sides;
                 self.save_config();
@@ -1848,6 +1875,15 @@ unsafe extern "system" fn wnd_proc(
             PostQuitMessage(0);
             LRESULT(0)
         }
+        WM_APP_TRAY_ICON => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            match ev {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => state.toggle_manual_hide(),
+                WM_RBUTTONUP | WM_CONTEXTMENU => state.show_context_menu(),
+                _ => {}
+            }
+            LRESULT(0)
+        }
         WM_APP_UPDATE_EVENT => {
             state.on_update_event();
             LRESULT(0)
@@ -1945,7 +1981,13 @@ unsafe extern "system" fn wnd_proc(
             drop(Box::from_raw(ptr));
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+                state.tray.add();
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 

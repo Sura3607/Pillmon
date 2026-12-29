@@ -8,10 +8,10 @@
 Written in **pure Rust + Win32 API** — no Electron, no WebView2, no background bloat.
 
 <p>
-  <img src="https://img.shields.io/badge/release-v0.2.0-3b82f6?style=flat" alt="Release v0.2.0" />
-  <img src="https://img.shields.io/badge/Private%20RAM-0.32%20MB-10b981?style=flat" alt="Private RAM 0.32 MB" />
-  <img src="https://img.shields.io/badge/Idle%20CPU-0.026%25-10b981?style=flat" alt="Idle CPU 0.026%" />
-  <img src="https://img.shields.io/badge/binary-686%20KB-6366f1?style=flat" alt="Binary 686 KB" />
+  <img src="https://img.shields.io/badge/release-v0.2.1-3b82f6?style=flat" alt="Release v0.2.1" />
+  <img src="https://img.shields.io/badge/Private%20RAM-0.33%20MB-10b981?style=flat" alt="Private RAM 0.33 MB" />
+  <img src="https://img.shields.io/badge/Idle%20CPU-0.009%25-10b981?style=flat" alt="Idle CPU 0.009%" />
+  <img src="https://img.shields.io/badge/binary-687.5%20KB-6366f1?style=flat" alt="Binary 687.5 KB" />
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat" alt="MIT License" />
 </p>
 
@@ -23,7 +23,7 @@ Written in **pure Rust + Win32 API** — no Electron, no WebView2, no background
   <img src="https://img.shields.io/badge/Zero%20WebView-10b981?style=flat" alt="Zero WebView" />
 </p>
 
-**[User Guide](./docs/GUIDE.md)** · **[Changelog](./CHANGELOG.md)** · **[Release Notes v0.2.0](./releases/v0.2.0.md)** · **[Releases](https://github.com/Sura3607/Pillmon/releases/latest)** · **[Commands](./docs/COMMANDS.md)**
+**[User Guide](./docs/GUIDE.md)** · **[Changelog](./CHANGELOG.md)** · **[Release Notes v0.2.1](./releases/v0.2.1.md)** · **[Releases](https://github.com/Sura3607/Pillmon/releases/latest)** · **[Commands](./docs/COMMANDS.md)**
 
 <br />
 
@@ -63,19 +63,19 @@ Start-Process .\target\release\pillmon.exe
 
 Most desktop widgets ship an entire Chromium or WebView2 runtime just to show three numbers. **pillmon** talks directly to the Windows kernel and GDI so it practically disappears into your system tray budget.
 
-- **Featherweight footprint:** `0.32 MB` Private Working Set (`0 KB` drift), `0.026%` idle CPU, `686 KB` `opt-level = 3` executable.
+- **Featherweight footprint:** `0.33 MB` Private Working Set (`0 KB` drift), `0.009%` idle CPU, `687.5 KB` `opt-level = 3` executable.
 - **Strictly on-demand:** Process lists, TCP ports, and network counters are only queried while expanded — collapsing drops buffers straight back to zero capacity, backed by a `2.5 MB` RAM watchdog.
 - **Gaming-safe & dual-GPU friendly:** Runs at `BelowNormal` priority + Windows 11 EcoQoS with coalescable timers, detects borderless fullscreen games directly, and reads GPU utilization via `D3DKMT` (`gdi32.dll`) without waking a sleeping discrete GPU (dGPU).
 - **Zero focus stealing:** Uses `WS_EX_NOACTIVATE` + `MA_NOACTIVATE` so clicking or dragging never interrupts your active app or game.
 
-| Metric (`--release`, 20s soak) | `pillmon v0.2.0` | Target |
+| Metric (`--release`, 20s soak) | `pillmon v0.2.1` | Target |
 | --- | :---: | :---: |
-| Executable size | `686 KB` (`opt-level = 3`, icon + updater) | `<= 800 KB` |
-| **Private Working Set** | **`0.32 MB`** (`332 KB`, `0 KB` drift) | `< 5 MB` |
-| **CPU idle** | **`0.026%`** (`BelowNormal` + EcoQoS) | `< 0.3%` |
-| Handles / Threads / GDI | **`88` / `4` / `17`** (`0` drift) | Zero leaks |
-| Loaded DLLs (idle) | **`19`** (`winhttp`/`bcrypt`/`shell32`/`iphlpapi`/`psapi`: `False`) | Minimal |
-| Unit tests | **`23/23 passed`** | 100% |
+| Executable size | `687.5 KB` (`opt-level = 3`, icon + updater + tray) | `<= 800 KB` |
+| **Private Working Set** | **`0.33 MB`** (`340 KB`, `0 KB` drift) | `< 5 MB` |
+| **CPU idle** | **`0.009%`** (`BelowNormal` + EcoQoS) | `< 0.3%` |
+| Handles / Threads / GDI | **`136` / `4` / `17`** (`0` drift) | Zero leaks |
+| Loaded DLLs (idle) | **`25`** (`winhttp`/`bcrypt`/`iphlpapi`/`psapi`: `False`) | `<= 32` |
+| Unit tests | **`25/25 passed`** | 100% |
 
 ---
 
@@ -131,7 +131,7 @@ Most desktop widgets ship an entire Chromium or WebView2 runtime just to show th
 | --- | --- |
 | [docs/GUIDE.md](./docs/GUIDE.md) | **Single official user guide** (always updated in place for the latest release) |
 | [CHANGELOG.md](./CHANGELOG.md) | Compact version index with links to individual release notes |
-| [releases/v0.2.0.md](./releases/v0.2.0.md) | Detailed release notes for `v0.2.0` |
+| [releases/v0.2.1.md](./releases/v0.2.1.md) | Detailed release notes for `v0.2.1` |
 | [docs/COMMANDS.md](./docs/COMMANDS.md) | PowerShell handbook for checking, testing, building, and benchmarking |
 
 ---
