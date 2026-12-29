@@ -38,11 +38,11 @@ src/
 ```
 
 - **RAII cho `unsafe` Win32:** mọi khối `unsafe` gọi Win32 API phải bọc trong wrapper RAII nhỏ gọn (`impl Drop`) để giải phóng sạch `HANDLE`, `HDC`, `HBITMAP`, `HBRUSH`, `HFONT`, PDH query... (tuyệt đối không leak GDI/Kernel handle).
-- **Cấu hình release tối ưu size & memory** (dùng trong `Cargo.toml`):
+- **Cấu hình release ưu tiên hiệu năng runtime** (RAM/CPU khi chạy & chơi game quan trọng hơn kích thước file `.exe`; dùng trong `Cargo.toml`):
 
 ```toml
 [profile.release]
-opt-level = "s"   # hoặc "z" để ưu tiên kích thước & footprint nhỏ nhất
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
@@ -50,6 +50,10 @@ panic = "abort"
 ```
 
 - **Kiểm chứng hiệu năng:** mọi thay đổi lớn đều phải build bản `--release` và đo lại **Private Working Set** + **CPU idle** thực tế bằng các lệnh trong [docs/COMMANDS.md](./docs/COMMANDS.md) để đảm bảo không vượt ngưỡng (`< 5 MB` RAM, `< 0.3%` CPU idle).
+- **Quy ước đặt version (`vX.Y.Z`):**
+  - **`X` (số đầu — Major):** big update, thay đổi lớn về kiến trúc hoặc trải nghiệm.
+  - **`Y` (số giữa — Minor):** thêm tính năng mới, ý tưởng mới của tác giả, hoặc bản release định kỳ.
+  - **`Z` (số cuối — Patch):** hotfix, sửa bug, tối ưu hiệu năng (optimize), hoặc cập nhật tài liệu (doc).
 - **Cập nhật tài liệu mỗi phiên bản:**
   - [README.md](./README.md) là **trang giới thiệu (landing page)** trên GitHub (badges, ảnh demo trong `assets/`, Quick Start).
   - [docs/GUIDE.md](./docs/GUIDE.md) là **1 file hướng dẫn chính thức duy nhất** (luôn cập nhật trực tiếp theo bản mới nhất).
