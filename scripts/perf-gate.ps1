@@ -162,7 +162,9 @@ $forbiddenStaticDlls = @(
     "webview2loader.dll",
     "pdh.dll",
     "d2d1.dll",
-    "dwrite.dll"
+    "dwrite.dll",
+    "winhttp.dll",
+    "bcrypt.dll"
 )
 
 $forbiddenRuntimeDlls = @(
@@ -173,7 +175,9 @@ $forbiddenRuntimeDlls = @(
     "iconcodecservice.dll",
     "msctf.dll",
     "webview2loader.dll",
-    "pdh.dll"
+    "pdh.dll",
+    "winhttp.dll",
+    "bcrypt.dll"
 )
 
 $forbiddenCrates = @(

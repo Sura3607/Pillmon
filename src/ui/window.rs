@@ -20,15 +20,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowLongW,
-    GetWindowRect, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, GWL_STYLE, IDC_ARROW, IDC_SIZEALL,
-    MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE,
+    GetWindowRect, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, GWL_STYLE, IDC_ARROW,
+    IDC_SIZEALL, IDYES, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_CREATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_THICKFRAME,
 };
 
 const QUNS_BUSY: i32 = 2;
@@ -123,6 +125,7 @@ use crate::modules::now_playing::NowPlayingModule;
 use crate::modules::top_cpu::TopCpuModule;
 use crate::modules::top_ram::TopRamModule;
 use crate::modules::{hit_test, PanelModule};
+use crate::updater::{UpdateBridge, UpdateEvent, CURRENT_VERSION, WM_APP_UPDATE_EVENT};
 
 use super::canvas::{Canvas, Fonts, RectPx, Rgba};
 use super::layout::{
@@ -175,6 +178,8 @@ const IDX_FOCUS: usize = 5;
 const CMD_EXIT: usize = 1001;
 const CMD_TOGGLE_VERTICAL: usize = 1002;
 const CMD_TOGGLE_LOCK: usize = 1003;
+const CMD_TOGGLE_STARTUP: usize = 1004;
+const CMD_CHECK_UPDATE: usize = 1005;
 const CMD_SNAP_BASE: usize = 1100;
 const CMD_MODULE_BASE: usize = 1200;
 
@@ -230,6 +235,7 @@ struct AppState {
     metrics: SystemMetrics,
     snapshot: SystemSnapshot,
     media_bridge: MediaBridge,
+    update_bridge: UpdateBridge,
     modules: Vec<Box<dyn PanelModule>>,
     active_idx: usize,
     cpu_fast_pending: bool,
@@ -334,6 +340,7 @@ impl AppState {
             metrics,
             snapshot,
             media_bridge,
+            update_bridge: UpdateBridge::new(),
             modules,
             active_idx,
             cpu_fast_pending: false,
@@ -1628,6 +1635,19 @@ impl AppState {
             };
             let _ = AppendMenuW(hmenu.0, lock_flags, CMD_TOGGLE_LOCK, w!("Khóa vị trí"));
 
+            let startup_enabled = crate::startup::is_enabled();
+            let startup_flags = if startup_enabled {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(
+                hmenu.0,
+                startup_flags,
+                CMD_TOGGLE_STARTUP,
+                w!("Khởi động cùng Windows"),
+            );
+
             if let Ok(sub_hk) = CreatePopupMenu() {
                 let _ = AppendMenuW(
                     sub_hk,
@@ -1664,6 +1684,27 @@ impl AppState {
             }
 
             let _ = AppendMenuW(hmenu.0, MF_SEPARATOR, 0, None);
+            let avail_tag = self.update_bridge.available_tag();
+            let (upd_flags, upd_label) = if self.update_bridge.is_busy() {
+                (
+                    MF_STRING | MF_GRAYED,
+                    "Đang kiểm tra cập nhật...".to_string(),
+                )
+            } else if let Some(ref tag) = avail_tag {
+                (MF_STRING, format!("Cập nhật lên {tag}"))
+            } else {
+                (MF_STRING, format!("Kiểm tra cập nhật (v{CURRENT_VERSION})"))
+            };
+            let upd_wide: Vec<u16> = upd_label
+                .encode_utf16()
+                .chain(core::iter::once(0))
+                .collect();
+            let _ = AppendMenuW(
+                hmenu.0,
+                upd_flags,
+                CMD_CHECK_UPDATE,
+                PCWSTR(upd_wide.as_ptr()),
+            );
             let _ = AppendMenuW(hmenu.0, MF_STRING, CMD_EXIT, w!("Thoát pillmon"));
 
             let mut pt = POINT::default();
@@ -1688,12 +1729,80 @@ impl AppState {
             } else if id == CMD_TOGGLE_LOCK {
                 self.locked = !self.locked;
                 self.save_config();
+            } else if id == CMD_TOGGLE_STARTUP {
+                let _ = crate::startup::set_enabled(!startup_enabled);
+            } else if id == CMD_CHECK_UPDATE {
+                if let Some(tag) = avail_tag {
+                    let msg = format!(
+                        "Tải và cập nhật pillmon lên {tag} ngay bây giờ?\n\nỨng dụng sẽ tự đóng và mở lại sau khi cập nhật xong."
+                    );
+                    let msg_w: Vec<u16> = msg.encode_utf16().chain(core::iter::once(0)).collect();
+                    let res = MessageBoxW(
+                        self.hwnd,
+                        PCWSTR(msg_w.as_ptr()),
+                        w!("Cập nhật pillmon"),
+                        MB_YESNO | MB_ICONQUESTION,
+                    );
+                    if res == IDYES {
+                        self.update_bridge.download_and_apply(self.hwnd, tag);
+                    }
+                } else {
+                    self.update_bridge.check_for_updates(self.hwnd);
+                }
             } else if id >= CMD_MODULE_BASE && id < CMD_MODULE_BASE + MODULE_MENU_NAMES.len() {
                 self.pinned = true;
                 self.switch_module(id - CMD_MODULE_BASE);
             } else if id >= CMD_SNAP_BASE && id < CMD_SNAP_BASE + SNAP_MENU_ITEMS.len() {
                 let target = SNAP_MENU_ITEMS[id - CMD_SNAP_BASE].0;
                 self.snap_to_anchor(target);
+            }
+        }
+    }
+
+    fn on_update_event(&mut self) {
+        let Some(event) = self.update_bridge.take_event() else {
+            return;
+        };
+        unsafe {
+            match event {
+                UpdateEvent::UpToDate => {
+                    let msg = format!("pillmon v{CURRENT_VERSION} là phiên bản mới nhất.");
+                    let msg_w: Vec<u16> = msg.encode_utf16().chain(core::iter::once(0)).collect();
+                    let _ = MessageBoxW(
+                        self.hwnd,
+                        PCWSTR(msg_w.as_ptr()),
+                        w!("Cập nhật pillmon"),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                UpdateEvent::Available { tag } => {
+                    let msg = format!(
+                        "Đã có phiên bản mới: {tag} (hiện tại: v{CURRENT_VERSION}).\n\nTải về, xác thực SHA-256 và cập nhật ngay?"
+                    );
+                    let msg_w: Vec<u16> = msg.encode_utf16().chain(core::iter::once(0)).collect();
+                    let res = MessageBoxW(
+                        self.hwnd,
+                        PCWSTR(msg_w.as_ptr()),
+                        w!("Cập nhật pillmon"),
+                        MB_YESNO | MB_ICONQUESTION,
+                    );
+                    if res == IDYES {
+                        self.update_bridge.download_and_apply(self.hwnd, tag);
+                    }
+                }
+                UpdateEvent::ReadyToExit => {
+                    PostQuitMessage(0);
+                }
+                UpdateEvent::Error(err) => {
+                    let msg = format!("Cập nhật thất bại:\n{err}");
+                    let msg_w: Vec<u16> = msg.encode_utf16().chain(core::iter::once(0)).collect();
+                    let _ = MessageBoxW(
+                        self.hwnd,
+                        PCWSTR(msg_w.as_ptr()),
+                        w!("Cập nhật pillmon"),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
             }
         }
     }
@@ -1733,6 +1842,14 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_HOTKEY => {
             state.on_hotkey(wparam.0 as i32);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_EVENT => {
+            state.on_update_event();
             LRESULT(0)
         }
         WM_APP_MEDIA_UPDATED => {

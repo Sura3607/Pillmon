@@ -1,29 +1,35 @@
 # pillmon — Official User Guide
 
-> **Current version:** `v0.1.2`  
-> ← Overview: [README.md](../README.md) · Version index: [CHANGELOG.md](../CHANGELOG.md) · Latest release notes: [v0.1.2](../releases/v0.1.2.md) · Developer commands: [COMMANDS.md](./COMMANDS.md)
+> **Current version:** `v0.2.0`  
+> ← Overview: [README.md](../README.md) · Version index: [CHANGELOG.md](../CHANGELOG.md) · Latest release notes: [v0.2.0](../releases/v0.2.0.md) · Developer commands: [COMMANDS.md](./COMMANDS.md)
 
 This file (`docs/GUIDE.md`) is the **single official living guide** for `pillmon` and is always updated in place to match the latest version.
 
 ---
 
-## 1. Verified Performance (`v0.1.2`)
+## 1. Verified Performance (`v0.2.0`)
 
 | Metric | Measured (`--release`, idle) | Target |
 | --- | --- | --- |
-| Executable size | `581.0 KB` (`opt-level = 3` + icon) | Performance-first |
-| **Private Working Set** | **`0.33 MB`** (`340 KB`) | `< 5 MB` |
-| Commit / Peak Working Set | **`1.68 MB` (`1720 KB`)** / **`8.52 MB` (`8728 KB`)** | Bounded |
-| Handles / Threads | **`88` / `4`** | Zero leaks |
-| **Idle CPU** | **`0.04%`** (`BelowNormal` + EcoQoS) | `< 0.3%` |
-| Loaded DLLs (idle) | **`20`** (`shell32`/`iphlpapi`/`psapi`/`wic`: `False`) | Minimal |
-| Unit tests | **`17/17 passed`** (`0.32s`) | 100% |
+| Executable size | `686 KB` (`opt-level = 3`, icon + updater) | `<= 800 KB` |
+| **Private Working Set** | **`0.32 MB`** (`332 KB`, `0 KB` drift) | `< 5 MB` |
+| Handles / Threads / GDI | **`88` / `4` / `17`** (`0` drift) | Zero leaks |
+| **Idle CPU** | **`0.026%`** (`BelowNormal` + EcoQoS) | `< 0.3%` |
+| Loaded DLLs (idle) | **`19`** (`winhttp`/`bcrypt`/`shell32`/`iphlpapi`/`psapi`: `False`) | Minimal |
+| Unit tests | **`23/23 passed`** (`0.31s`) | 100% |
 
 > **Gaming-safe & anti-RAM-creep safeguards:** `pillmon` runs at `BELOW_NORMAL_PRIORITY_CLASS` with Windows 11 EcoQoS (E-core preference) and `SetCoalescableTimer` background ticks. While idle and collapsed, a built-in watchdog checks self Private Working Set every `60s` against a `2.5 MB` soft ceiling and trims every `5 min`. Process scans use single-syscall `NtQuerySystemInformation` with an `8 MB` hint cap.
 
 ---
 
-## 2. Build, Run & Verification
+## 2. Install, Startup, Updates & Build
+
+**Recommended (Installer, no Admin required):**
+1. Download `pillmon-setup-vX.Y.Z-x86_64-windows.exe` from [GitHub Releases](https://github.com/Sura3607/Pillmon/releases/latest).
+2. Run it to install per-user to `%LOCALAPPDATA%\Programs\pillmon\`, with optional Start Menu / Desktop shortcut and **Khởi động cùng Windows** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+3. To check for updates later, right-click the pill → **`Kiểm tra cập nhật (vX.Y.Z)`**. Updates are strictly on-demand, downloaded over HTTPS via lazy-loaded `winhttp.dll`, verified against `SHA256SUMS.txt` via `bcrypt.dll`, and applied cleanly (silent Inno Setup upgrade or atomic portable replace).
+
+**Build from source:**
 
 **Requirements:** Windows 10/11 (x64) and Rust toolchain. The `x86_64-pc-windows-gnu` target uses `-C link-self-contained=yes` configured in `.cargo/config.toml` so `cargo test` runs cleanly.
 

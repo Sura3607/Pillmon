@@ -1,15 +1,13 @@
-name: Release (Manual CD)
+name: Release
 
-# CD is intentionally manual-only for now.
-# To enable automatic releases on version tags later, uncomment the block below:
-#   push:
-#     tags:
-#       - 'v*.*.*'
 on:
+  push:
+    tags:
+      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (e.g. v0.1.2)'
+        description: 'Release tag to build and publish (e.g. v0.2.0)'
         required: true
         type: string
       prerelease:
@@ -20,7 +18,7 @@ on:
       draft:
         description: 'Create GitHub Release as draft'
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -51,11 +49,15 @@ jobs:
             $tag = "${{ github.ref_name }}"
           }
           if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
-            throw "Invalid tag '$tag'. Expected format vX.Y.Z (e.g. v0.1.2)."
+            throw "Invalid tag '$tag'. Expected format vX.Y.Z (e.g. v0.2.0)."
           }
           $version = $matches[1]
+          $isDraft = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.draft }}" } else { "false" }
+          $isPre = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.prerelease }}" } else { "false" }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "draft=$isDraft"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "prerelease=$isPre"
 
       - name: Checkout repository at tag
         uses: actions/checkout@v4
@@ -110,6 +112,32 @@ jobs:
         shell: pwsh
         run: .\scripts\perf-gate.ps1 -ExePath ".\target\release\pillmon.exe" -ExpectedTag "${{ steps.meta.outputs.tag }}" -StopExisting
 
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          & $iscc "/DAppVersion=$version" "/DAppTag=$tag" "/DSourceExe=..\target\release\pillmon.exe" "/DOutputDir=..\dist" "installer\pillmon.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
       - name: Stage release artifacts & SHA-256 checksums
         id: stage
         shell: pwsh
@@ -121,7 +149,12 @@ jobs:
 
           $srcExe = "target\release\pillmon.exe"
           $outExe = "$dist\pillmon-$tag-x86_64-windows.exe"
+          $outSetup = "$dist\pillmon-setup-$tag-x86_64-windows.exe"
           $outZip = "$dist\pillmon-$tag-x86_64-windows.zip"
+
+          if (-not (Test-Path $outSetup)) {
+            throw "Expected installer not found at $outSetup"
+          }
 
           Copy-Item $srcExe $outExe -Force
           Copy-Item $srcExe "$pkg\pillmon.exe" -Force
@@ -129,9 +162,11 @@ jobs:
           Compress-Archive -Path "$pkg\*" -DestinationPath $outZip -Force
 
           $exeHash = (Get-FileHash -Path $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -Path $outSetup -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -Path $outZip -Algorithm SHA256).Hash.ToLowerInvariant()
           $sums = @(
             "$exeHash  $(Split-Path -Leaf $outExe)",
+            "$setupHash  $(Split-Path -Leaf $outSetup)",
             "$zipHash  $(Split-Path -Leaf $outZip)"
           )
           $sums | Set-Content -Path "$dist\SHA256SUMS.txt" -Encoding ASCII
@@ -155,8 +190,8 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: pillmon ${{ steps.meta.outputs.tag }}
-          draft: ${{ inputs.draft }}
-          prerelease: ${{ inputs.prerelease }}
+          draft: ${{ steps.meta.outputs.draft == 'true' }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           body_path: ${{ steps.stage.outputs.notes_path }}
           files: dist/*
 
@@ -166,8 +201,8 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: pillmon ${{ steps.meta.outputs.tag }}
-          draft: ${{ inputs.draft }}
-          prerelease: ${{ inputs.prerelease }}
+          draft: ${{ steps.meta.outputs.draft == 'true' }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: dist/*
 
