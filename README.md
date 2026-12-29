@@ -6,19 +6,19 @@
 Written in **pure Rust + Win32 API** — no Electron, no WebView2, no background bloat.
 
 <p>
-  <img src="https://img.shields.io/badge/release-v0.1.0-3b82f6?style=flat-square" alt="Release v0.1.0" />
-  <img src="https://img.shields.io/badge/Private%20RAM-0.33%20MB-10b981?style=flat-square" alt="Private RAM 0.33 MB" />
-  <img src="https://img.shields.io/badge/Idle%20CPU-0.03%25-10b981?style=flat-square" alt="Idle CPU 0.03%" />
-  <img src="https://img.shields.io/badge/binary-361.5%20KB-6366f1?style=flat-square" alt="Binary 361.5 KB" />
-  <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square" alt="MIT License" />
+  <img src="https://img.shields.io/badge/release-v0.1.0-3b82f6?style=flat" alt="Release v0.1.0" />
+  <img src="https://img.shields.io/badge/Private%20RAM-0.33%20MB-10b981?style=flat" alt="Private RAM 0.33 MB" />
+  <img src="https://img.shields.io/badge/Idle%20CPU-0.03%25-10b981?style=flat" alt="Idle CPU 0.03%" />
+  <img src="https://img.shields.io/badge/binary-361.5%20KB-6366f1?style=flat" alt="Binary 361.5 KB" />
+  <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat" alt="MIT License" />
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
-  <img src="https://img.shields.io/badge/Win32%20API-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Win32 API" />
-  <img src="https://img.shields.io/badge/GDI%20%2F%20DIBSection-1f2937?style=flat-square" alt="GDI / DIBSection" />
-  <img src="https://img.shields.io/badge/Windows%2010%20%2F%2011-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 10 / 11" />
-  <img src="https://img.shields.io/badge/Zero%20WebView-10b981?style=flat-square" alt="Zero WebView" />
+  <img src="https://img.shields.io/badge/Rust-000000?style=flat&logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/Win32%20API-0078D6?style=flat" alt="Win32 API" />
+  <img src="https://img.shields.io/badge/GDI%20%2F%20DIBSection-1f2937?style=flat" alt="GDI / DIBSection" />
+  <img src="https://img.shields.io/badge/Windows%2010%20%2F%2011-0078D4?style=flat" alt="Windows 10 / 11" />
+  <img src="https://img.shields.io/badge/Zero%20WebView-10b981?style=flat" alt="Zero WebView" />
 </p>
 
 **[User Guide](./docs/GUIDE.md)** · **[Changelog](./CHANGELOG.md)** · **[Release Notes v0.1.0](./releases/v0.1.0.md)** · **[Commands](./docs/COMMANDS.md)**
