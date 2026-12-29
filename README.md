@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./assets/logo.jpg" alt="pillmon logo" width="96" />
+
 # pillmon
 
 **An ultra-lightweight Dynamic Island system monitor for Windows 11.**  
