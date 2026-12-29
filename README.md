@@ -38,6 +38,13 @@ Written in **pure Rust + Win32 API** — no Electron, no WebView2, no background
 **Install prebuilt (recommended, no admin required):**  
 Download `pillmon-setup-vX.Y.Z-x86_64-windows.exe` from the **[latest GitHub Release](https://github.com/Sura3607/Pillmon/releases/latest)**. Check for future updates anytime from the right-click menu (**`Kiểm tra cập nhật`**).
 
+**Or install via Scoop:**
+
+```powershell
+scoop bucket add sura3607 https://github.com/Sura3607/scoop-bucket
+scoop install sura3607/pillmon
+```
+
 **Or build from source:**
 
 ```powershell
