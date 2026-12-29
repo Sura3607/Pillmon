@@ -10,7 +10,7 @@ use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 const MAX_ENUM_ADAPTERS: usize = 16;
 const MAX_TRACKED_ADAPTERS: usize = 4;
 const MAX_TRACKED_NODES: usize = 32;
-const DORMANT_SWEEP_INTERVAL: u32 = 4;
+const DORMANT_SWEEP_INTERVAL: u32 = 6;
 const IDLE_BEFORE_DORMANT_TICKS: u8 = 2;
 
 const KMTQAITYPE_ADAPTERTYPE: u32 = 15;

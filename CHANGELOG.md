@@ -1,6 +1,7 @@
 # Changelog
 
 > **Convention:** `CHANGELOG.md` maintains a compact **version index & links**. Detailed release notes for every version live in individual files inside [`releases/`](./releases/).  
+> **Versioning:** `MAJOR` = big updates · `MINOR` = new features / user ideas / periodic releases · `PATCH` = hotfixes, bug fixes, optimizations, and docs.  
 > Overview: [README.md](./README.md) · Official User Guide: [docs/GUIDE.md](./docs/GUIDE.md)
 
 ## [Unreleased]
@@ -11,4 +12,5 @@
 
 | Version | Date | Highlights | Idle RAM / CPU | Release Notes |
 | --- | --- | --- | :---: | --- |
+| **`v0.1.1`** | `2026-12-29` | Optimization-only: `opt-level = 3`, `BelowNormal` + EcoQoS, `SetCoalescableTimer`, borderless fullscreen fast path, `NtQuerySystemInformation`, `PillCache`/SWAR, `20` DLLs, `2.5 MB` RAM watchdog | `0.35 MB` / `0.02%` | [releases/v0.1.1.md](./releases/v0.1.1.md) |
 | **`v0.1.0`** | `2026-12-29` | 6 on-demand modules (`RAM`, `CPU`, `NET`, `PORT`, `PLAY`, `FOCUS`), multi-monitor + portrait-aware 12-zone snap, 6 global hotkeys, zero-alloc rendering | `0.33 MB` / `0.03%` | [releases/v0.1.0.md](./releases/v0.1.0.md) |

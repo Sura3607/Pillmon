@@ -1,23 +1,25 @@
 # pillmon — Official User Guide
 
-> **Current version:** `v0.1.0`  
-> ← Overview: [README.md](../README.md) · Version index: [CHANGELOG.md](../CHANGELOG.md) · Latest release notes: [v0.1.0](../releases/v0.1.0.md) · Developer commands: [COMMANDS.md](./COMMANDS.md)
+> **Current version:** `v0.1.1`  
+> ← Overview: [README.md](../README.md) · Version index: [CHANGELOG.md](../CHANGELOG.md) · Latest release notes: [v0.1.1](../releases/v0.1.1.md) · Developer commands: [COMMANDS.md](./COMMANDS.md)
 
 This file (`docs/GUIDE.md`) is the **single official living guide** for `pillmon` and is always updated in place to match the latest version.
 
 ---
 
-## 1. Verified Performance (`v0.1.0`)
+## 1. Verified Performance (`v0.1.1`)
 
-| Metric | Measured (`--release`) | Target |
+| Metric | Measured (`--release`, 20s soak) | Target |
 | --- | --- | --- |
-| Executable size | **`361.5 KB`** (`370,176 B`) | Minimal |
-| **Private Working Set** | **`0.33 MB`** | `< 5 MB` |
-| Working Set / Private Mem | `1.20 MB` / `1.63 MB` | — |
-| Handles / Threads | `100` / `4` | Zero leaks |
-| **Idle CPU (5s average)** | **`0.03%`** | `< 0.3%` |
-| `shcore.dll` loaded | `False` (`23` DLLs) | Minimal |
-| Unit tests | **`13/13 passed`** (`0.31s`) | 100% |
+| Executable size | `451.5 KB` (`opt-level = 3`) | Performance-first |
+| **Private Working Set** | **`0.35 MB`** (`360 KB`, flat) | `< 5 MB` |
+| Commit / Peak Working Set | **`1.53 MB` (`1564 KB`, `0 KB` drift)** / **`8.42 MB` (`8624 KB`)** | Bounded |
+| Handles / Threads / GDI | **`88` / `4` / `7`** | Zero leaks |
+| **Idle CPU** | **`~0.02%`** (`BelowNormal` + EcoQoS) | `< 0.3%` |
+| Loaded DLLs (idle) | **`20`** (`shell32`/`iphlpapi`/`psapi`: `False`) | Minimal |
+| Unit tests | **`17/17 passed`** (`0.31s`) | 100% |
+
+> **Gaming-safe & anti-RAM-creep safeguards:** `pillmon` runs at `BELOW_NORMAL_PRIORITY_CLASS` with Windows 11 EcoQoS (E-core preference) and `SetCoalescableTimer` background ticks. While idle and collapsed, a built-in watchdog checks self Private Working Set every `60s` against a `2.5 MB` soft ceiling and trims every `5 min`. Process scans use single-syscall `NtQuerySystemInformation` with an `8 MB` hint cap.
 
 ---
 
@@ -76,7 +78,7 @@ When collapsed, the pill displays `CPU % · RAM % · GPU %` with subtle color th
   - Snap scoring uses aspect-ratio-normalized integer distance `(dx/W)² + (dy/H)²` so dragging near a narrow portrait bezel snaps accurately to side anchors.
 - **Auto vertical side pill (`56×116` logical px):** Docking to a left or right edge automatically switches to a stacked vertical layout (toggleable in the right-click menu).
 - **Magnetic glide & edge preview:** While dragging, a glowing blue edge bar previews the nearest anchor; releasing glides smoothly via `ease_out_cubic` (`160ms`).
-- **Per-monitor fullscreen auto-hide:** Combines `SHQueryUserNotificationState` with `MonitorFromWindow` so fullscreen apps on one monitor do not hide `pillmon` on your other monitors.
+- **Per-monitor fullscreen auto-hide:** Fast-paths DX12/Vulkan borderless fullscreen games and F11 video directly via `user32.dll` (`WS_CAPTION`/`WS_THICKFRAME` check), then lazy-loads `SHQueryUserNotificationState` when needed — hiding only on the monitor occupied by the fullscreen app and releasing hidden canvas buffers immediately.
 
 ---
 

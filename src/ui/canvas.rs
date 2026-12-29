@@ -337,12 +337,22 @@ impl Canvas {
             self.text_scratch = None;
         }
         if let Some(cache) = self.pill_cache.as_ref() {
-            if cache.w > w || cache.h > h {
+            if cache.w != w || cache.h != h {
                 self.pill_cache = None;
             }
         }
         self.view_w = w;
         self.view_h = h;
+    }
+
+    /// Drops all backing surfaces and caches when hidden (fullscreen/manual hide).
+    pub fn release_hidden_buffers(&mut self) {
+        self.reset_font_cache();
+        self.pill_cache = None;
+        self.text_scratch = None;
+        self.surface = None;
+        self.view_w = 0;
+        self.view_h = 0;
     }
 
     fn ensure_scratch(&mut self, req_w: i32, req_h: i32) -> bool {
@@ -549,6 +559,13 @@ impl Canvas {
         cache.radius_bits = radius_bits;
         cache.bg = bg;
         cache.border = border;
+        cache.pixels.clear();
+        if cache.pixels.capacity() > needed.saturating_mul(2) {
+            cache.pixels.shrink_to(needed);
+        }
+        cache
+            .pixels
+            .reserve(needed.saturating_sub(cache.pixels.capacity()));
         cache.pixels.clear();
         if stride == vw_u {
             cache.pixels.extend_from_slice(&pixels[..needed]);
@@ -963,5 +980,37 @@ impl Canvas {
                 ULW_ALPHA,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_hidden_buffers_drops_and_recovers_cleanly() {
+        let mut canvas = Canvas::new();
+        assert!(canvas.prepare_frame(236, 32, 236, 32));
+        canvas.clear_and_draw_pill(
+            16.0,
+            Rgba::new(18, 18, 22, 236),
+            Rgba::new(255, 255, 255, 36),
+        );
+        assert!(canvas.surface.is_some());
+        assert!(canvas.pill_cache.is_some());
+
+        canvas.release_hidden_buffers();
+        assert!(canvas.surface.is_none());
+        assert!(canvas.text_scratch.is_none());
+        assert!(canvas.pill_cache.is_none());
+
+        assert!(canvas.prepare_frame(236, 32, 236, 32));
+        canvas.clear_and_draw_pill(
+            16.0,
+            Rgba::new(18, 18, 22, 236),
+            Rgba::new(255, 255, 255, 36),
+        );
+        assert!(canvas.surface.is_some());
+        assert!(canvas.pill_cache.is_some());
     }
 }

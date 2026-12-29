@@ -13,7 +13,7 @@ use windows::Media::Control::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_VOLUME_DOWN, VK_VOLUME_UP,
@@ -22,9 +22,25 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 type FnCoInitializeEx = unsafe extern "system" fn(*const c_void, u32) -> i32;
 type FnCoUninitialize = unsafe extern "system" fn();
+type FnCoFreeUnusedLibrariesEx = unsafe extern "system" fn(u32, u32);
 
 static FN_CO_INIT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static FN_CO_UNINIT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+const MEDIA_WORKER_STACK_BYTES: usize = 256 * 1024;
+
+/// Releases unused COM/WinRT DLLs and proxies ONLY if `ole32.dll` is already loaded.
+pub fn free_unused_com_if_loaded() {
+    unsafe {
+        let Ok(ole32) = GetModuleHandleW(w!("ole32.dll")) else {
+            return;
+        };
+        if let Some(p) = GetProcAddress(ole32, s!("CoFreeUnusedLibrariesEx")) {
+            let free_fn: FnCoFreeUnusedLibrariesEx =
+                transmute::<unsafe extern "system" fn() -> isize, FnCoFreeUnusedLibrariesEx>(p);
+            free_fn(0, 0);
+        }
+    }
+}
 
 fn ole32_fns() -> Option<(FnCoInitializeEx, FnCoUninitialize)> {
     let mut pi = FN_CO_INIT.load(Ordering::Acquire);
@@ -265,6 +281,7 @@ fn execute_smtc_action(action: MediaAction) -> bool {
 pub struct MediaBridge {
     latest: Arc<Mutex<MediaSnapshot>>,
     in_flight: Arc<AtomicBool>,
+    action_in_flight: Arc<AtomicBool>,
 }
 
 impl MediaBridge {
@@ -272,6 +289,7 @@ impl MediaBridge {
         Self {
             latest: Arc::new(Mutex::new(MediaSnapshot::default())),
             in_flight: Arc::new(AtomicBool::new(false)),
+            action_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -293,18 +311,23 @@ impl MediaBridge {
         let latest = Arc::clone(&self.latest);
         let in_flight = Arc::clone(&self.in_flight);
 
-        thread::spawn(move || {
-            let _com = ComGuard::new_mta();
-            let snap = query_smtc_snapshot();
-            if let Ok(mut g) = latest.lock() {
-                *g = snap;
-            }
-            in_flight.store(false, Ordering::Release);
-            unsafe {
-                let target = HWND(hwnd_raw as *mut c_void);
-                let _ = PostMessageW(target, WM_APP_MEDIA_UPDATED, WPARAM(0), LPARAM(0));
-            }
-        });
+        let spawned = thread::Builder::new()
+            .stack_size(MEDIA_WORKER_STACK_BYTES)
+            .spawn(move || {
+                let _com = ComGuard::new_mta();
+                let snap = query_smtc_snapshot();
+                if let Ok(mut g) = latest.lock() {
+                    *g = snap;
+                }
+                in_flight.store(false, Ordering::Release);
+                unsafe {
+                    let target = HWND(hwnd_raw as *mut c_void);
+                    let _ = PostMessageW(target, WM_APP_MEDIA_UPDATED, WPARAM(0), LPARAM(0));
+                }
+            });
+        if spawned.is_err() {
+            self.in_flight.store(false, Ordering::Release);
+        }
     }
 
     pub fn trigger_action(&self, hwnd: HWND, action: MediaAction) {
@@ -320,33 +343,43 @@ impl MediaBridge {
             _ => {}
         }
 
+        if self.action_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let hwnd_raw = hwnd.0 as usize;
         let latest = Arc::clone(&self.latest);
         let in_flight = Arc::clone(&self.in_flight);
+        let action_in_flight = Arc::clone(&self.action_in_flight);
 
-        thread::spawn(move || {
-            let _com = ComGuard::new_mta();
-            if !execute_smtc_action(action) {
-                let vk = match action {
-                    MediaAction::Prev => VK_MEDIA_PREV_TRACK,
-                    MediaAction::TogglePlayPause => VK_MEDIA_PLAY_PAUSE,
-                    MediaAction::Next => VK_MEDIA_NEXT_TRACK,
-                    MediaAction::VolDown => VK_VOLUME_DOWN,
-                    MediaAction::VolUp => VK_VOLUME_UP,
-                };
-                send_media_key_fallback(vk);
-            }
-            thread::sleep(Duration::from_millis(140));
-            let snap = query_smtc_snapshot();
-            if let Ok(mut g) = latest.lock() {
-                *g = snap;
-            }
-            in_flight.store(false, Ordering::Release);
-            unsafe {
-                let target = HWND(hwnd_raw as *mut c_void);
-                let _ = PostMessageW(target, WM_APP_MEDIA_UPDATED, WPARAM(0), LPARAM(0));
-            }
-        });
+        let spawned = thread::Builder::new()
+            .stack_size(MEDIA_WORKER_STACK_BYTES)
+            .spawn(move || {
+                let _com = ComGuard::new_mta();
+                if !execute_smtc_action(action) {
+                    let vk = match action {
+                        MediaAction::Prev => VK_MEDIA_PREV_TRACK,
+                        MediaAction::TogglePlayPause => VK_MEDIA_PLAY_PAUSE,
+                        MediaAction::Next => VK_MEDIA_NEXT_TRACK,
+                        MediaAction::VolDown => VK_VOLUME_DOWN,
+                        MediaAction::VolUp => VK_VOLUME_UP,
+                    };
+                    send_media_key_fallback(vk);
+                }
+                thread::sleep(Duration::from_millis(140));
+                let snap = query_smtc_snapshot();
+                if let Ok(mut g) = latest.lock() {
+                    *g = snap;
+                }
+                in_flight.store(false, Ordering::Release);
+                action_in_flight.store(false, Ordering::Release);
+                unsafe {
+                    let target = HWND(hwnd_raw as *mut c_void);
+                    let _ = PostMessageW(target, WM_APP_MEDIA_UPDATED, WPARAM(0), LPARAM(0));
+                }
+            });
+        if spawned.is_err() {
+            self.action_in_flight.store(false, Ordering::Release);
+        }
     }
 }
 

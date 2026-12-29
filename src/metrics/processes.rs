@@ -1,15 +1,17 @@
 use core::ffi::c_void;
 use core::mem::{size_of, transmute};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use windows::core::{s, w};
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::ProcessStatus::{PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2};
 use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GetSystemTimeAsFileTime, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
 };
 
 use crate::ui::win32_raii::OwnedHandle;
@@ -19,8 +21,49 @@ pub const MAX_APP_NAME_U16: usize = 48;
 const SYSTEM_PROCESS_INFORMATION: u32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 const INITIAL_SYSINFO_BUF_LEN: usize = 512 * 1024;
+const MAX_SYSINFO_HINT_LEN: usize = 8 * 1024 * 1024;
 const MAX_SYSINFO_RETRIES: usize = 8;
 static LAST_SYSINFO_LEN: AtomicUsize = AtomicUsize::new(INITIAL_SYSINFO_BUF_LEN);
+
+type FnK32GetProcessMemoryInfo =
+    unsafe extern "system" fn(HANDLE, *mut PROCESS_MEMORY_COUNTERS, u32) -> i32;
+
+static FN_K32_GET_PM_INFO: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+fn resolve_k32_get_process_memory_info() -> Option<FnK32GetProcessMemoryInfo> {
+    let mut ptr = FN_K32_GET_PM_INFO.load(Ordering::Acquire);
+    if ptr.is_null() {
+        unsafe {
+            let hmod = GetModuleHandleW(w!("kernel32.dll")).ok()?;
+            let p = GetProcAddress(hmod, s!("K32GetProcessMemoryInfo"))?;
+            ptr = p as *mut c_void;
+            FN_K32_GET_PM_INFO.store(ptr, Ordering::Release);
+        }
+    }
+    unsafe { Some(transmute::<*mut c_void, FnK32GetProcessMemoryInfo>(ptr)) }
+}
+
+/// Reads the current process Private Working Set via `kernel32.dll!K32GetProcessMemoryInfo`
+/// (zero `psapi.dll` import).
+pub fn self_private_working_set_bytes() -> Option<u64> {
+    let get_pm_info = resolve_k32_get_process_memory_info()?;
+    let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        get_pm_info(
+            GetCurrentProcess(),
+            (&mut ex2 as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        )
+    };
+    if ok != 0 {
+        Some(ex2.PrivateWorkingSetSize as u64)
+    } else {
+        None
+    }
+}
 
 #[repr(C)]
 struct UnicodeString {
@@ -116,7 +159,7 @@ where
         if status == 0 {
             let next_hint = (return_len as usize)
                 .saturating_add(32 * 1024)
-                .max(INITIAL_SYSINFO_BUF_LEN);
+                .clamp(INITIAL_SYSINFO_BUF_LEN, MAX_SYSINFO_HINT_LEN);
             LAST_SYSINFO_LEN.store(next_hint, Ordering::Relaxed);
             ok = true;
             break;
@@ -498,17 +541,12 @@ pub fn terminate_app_by_name_u16(target_name: &[u16]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::transmute;
-    use windows::core::{s, w};
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    use windows::Win32::System::ProcessStatus::{
-        PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
-    };
-    use windows::Win32::System::Threading::GetCurrentProcess;
 
-    type FnK32GetProcessMemoryInfo =
-        unsafe extern "system" fn(HANDLE, *mut PROCESS_MEMORY_COUNTERS, u32) -> i32;
+    #[test]
+    fn self_private_working_set_returns_positive_bytes() {
+        let ws = self_private_working_set_bytes().expect("K32GetProcessMemoryInfo EX2 failed");
+        assert!(ws > 0, "expected positive private working set, got {ws}");
+    }
 
     #[test]
     fn nt_query_private_ws_matches_get_process_memory_info() {
@@ -524,24 +562,7 @@ mod tests {
         assert!(ok, "NtQuerySystemInformation failed");
         let nt_ws = nt_private_ws.expect("current PID missing from NtQuerySystemInformation");
 
-        let hmod = unsafe { LoadLibraryW(w!("kernel32.dll")) }.expect("load kernel32.dll");
-        let p = unsafe { GetProcAddress(hmod, s!("K32GetProcessMemoryInfo")) }
-            .expect("resolve K32GetProcessMemoryInfo");
-        let get_pm_info: FnK32GetProcessMemoryInfo = unsafe { transmute(p) };
-
-        let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
-            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-            ..Default::default()
-        };
-        let pm_ok = unsafe {
-            get_pm_info(
-                GetCurrentProcess(),
-                (&mut ex2 as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
-                size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-            )
-        };
-        assert!(pm_ok != 0, "K32GetProcessMemoryInfo EX2 failed");
-        let api_ws = ex2.PrivateWorkingSetSize as u64;
+        let api_ws = self_private_working_set_bytes().expect("K32GetProcessMemoryInfo EX2 failed");
 
         let diff = nt_ws.abs_diff(api_ws);
         let tol = (api_ws / 10).max(512 * 1024); // within 10% or 512 KB

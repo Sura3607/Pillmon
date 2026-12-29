@@ -19,16 +19,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-    GWLP_USERDATA, IDC_ARROW, IDC_SIZEALL, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_CREATE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, GWL_STYLE, IDC_ARROW, IDC_SIZEALL,
+    MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_CREATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
 const QUNS_BUSY: i32 = 2;
@@ -36,8 +36,45 @@ const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
 const QUNS_PRESENTATION_MODE: i32 = 4;
 
 type FnSHQueryUserNotificationState = unsafe extern "system" fn(*mut i32) -> i32;
+type FnSetCoalescableTimer = unsafe extern "system" fn(
+    HWND,
+    usize,
+    u32,
+    Option<unsafe extern "system" fn(HWND, u32, usize, u32)>,
+    u32,
+) -> usize;
 
 static FN_SH_QUERY_STATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static FN_SET_COALESCABLE_TIMER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+fn set_coalesced_timer(hwnd: HWND, id: usize, elapse_ms: u32, tolerance_ms: u32) {
+    let mut ptr = FN_SET_COALESCABLE_TIMER.load(Ordering::Acquire);
+    if ptr.is_null() {
+        unsafe {
+            if let Ok(user32) = GetModuleHandleW(w!("user32.dll")) {
+                if let Some(p) = GetProcAddress(user32, s!("SetCoalescableTimer")) {
+                    ptr = p as *mut c_void;
+                    FN_SET_COALESCABLE_TIMER.store(ptr, Ordering::Release);
+                }
+            }
+        }
+    }
+    if !ptr.is_null() {
+        unsafe {
+            let f: FnSetCoalescableTimer = transmute::<*mut c_void, FnSetCoalescableTimer>(ptr);
+            let _ = f(hwnd, id, elapse_ms, None, tolerance_ms);
+        }
+    } else {
+        unsafe {
+            let _ = SetTimer(hwnd, id, elapse_ms, None);
+        }
+    }
+}
+
+#[inline]
+fn is_borderless_fullscreen_style(style: u32) -> bool {
+    (style & WS_CHILD.0) == 0 && (style & WS_CAPTION.0) == 0 && (style & WS_THICKFRAME.0) == 0
+}
 
 fn sh_query_user_notification_state_fn() -> Option<FnSHQueryUserNotificationState> {
     let mut ptr = FN_SH_QUERY_STATE.load(Ordering::Acquire);
@@ -74,7 +111,10 @@ fn is_shell_desktop_window(hwnd: HWND) -> bool {
         || eq_ascii_u16(name, b"Shell_SecondaryTrayWnd")
 }
 
-use crate::metrics::media::{MediaAction, MediaBridge, WM_APP_MEDIA_UPDATED};
+use crate::metrics::media::{
+    free_unused_com_if_loaded, MediaAction, MediaBridge, WM_APP_MEDIA_UPDATED,
+};
+use crate::metrics::processes::self_private_working_set_bytes;
 use crate::metrics::{SystemMetrics, SystemSnapshot};
 use crate::modules::dev_ports::DevPortsModule;
 use crate::modules::focus::FocusModule;
@@ -106,7 +146,12 @@ const TIMER_SNAP: usize = 7;
 const INIT_TRIM_DELAY_MS: u32 = 2500;
 
 const METRICS_INTERVAL_MS: u32 = 1000;
+const METRICS_TOLERANCE_MS: u32 = 250;
 const METRICS_FULLSCREEN_INTERVAL_MS: u32 = 2000;
+const METRICS_FULLSCREEN_TOLERANCE_MS: u32 = 500;
+const RAM_WATCHDOG_CHECK_TICKS: u32 = 60;
+const RAM_PERIODIC_TRIM_TICKS: u32 = 300;
+const RAM_SOFT_CEILING_BYTES: u64 = 2_560 * 1024;
 const DWELL_MS: u32 = 350;
 const LEAVE_GRACE_MS: u32 = 220;
 const ANIM_INTERVAL_MS: u32 = 16;
@@ -209,6 +254,7 @@ struct AppState {
     snap_start_tick: u32,
     snap_from: (i32, i32),
     snap_to: (i32, i32),
+    idle_watchdog_ticks: u32,
 }
 
 impl AppState {
@@ -311,6 +357,7 @@ impl AppState {
             snap_start_tick: 0,
             snap_from: (init_x, init_y),
             snap_to: (init_x, init_y),
+            idle_watchdog_ticks: 0,
         }
     }
 
@@ -427,6 +474,12 @@ impl AppState {
             && fg_rc.bottom >= mon.bottom;
         if !covers_monitor {
             return false;
+        }
+        // Fast path: catch DX12/Vulkan borderless fullscreen games & F11 video
+        // without even loading shell32.dll.
+        let style = unsafe { GetWindowLongW(fg, GWL_STYLE) as u32 };
+        if is_borderless_fullscreen_style(style) {
+            return true;
         }
         let Some(query_state) = sh_query_user_notification_state_fn() else {
             return false;
@@ -747,6 +800,7 @@ impl AppState {
     }
 
     fn trim_working_set() {
+        free_unused_com_if_loaded();
         unsafe {
             if let Ok(heap) = GetProcessHeap() {
                 let _ = HeapCompact(heap, HEAP_FLAGS(0));
@@ -867,6 +921,7 @@ impl AppState {
             return;
         }
         self.fonts.ensure_expanded();
+        self.idle_watchdog_ticks = 0;
         self.modules[self.active_idx].on_expand(self.hwnd);
         self.state = PanelState::Expanding;
         self.anim_from = self.progress;
@@ -1090,9 +1145,11 @@ impl AppState {
                 self.hidden_manual = !self.hidden_manual;
                 if self.hidden_manual {
                     self.begin_collapse(true);
+                    self.canvas.release_hidden_buffers();
                     unsafe {
                         let _ = ShowWindow(self.hwnd, SW_HIDE);
                     }
+                    Self::trim_working_set();
                 } else {
                     unsafe {
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -1133,26 +1190,47 @@ impl AppState {
                     if !self.hidden_fullscreen {
                         self.hidden_fullscreen = true;
                         self.begin_collapse(true);
+                        self.canvas.release_hidden_buffers();
                         unsafe {
                             let _ = ShowWindow(self.hwnd, SW_HIDE);
-                            SetTimer(
-                                self.hwnd,
-                                TIMER_METRICS,
-                                METRICS_FULLSCREEN_INTERVAL_MS,
-                                None,
-                            );
                         }
+                        set_coalesced_timer(
+                            self.hwnd,
+                            TIMER_METRICS,
+                            METRICS_FULLSCREEN_INTERVAL_MS,
+                            METRICS_FULLSCREEN_TOLERANCE_MS,
+                        );
+                        Self::trim_working_set();
                     }
                     return;
                 } else if self.hidden_fullscreen {
                     self.hidden_fullscreen = false;
                     unsafe {
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                        SetTimer(self.hwnd, TIMER_METRICS, METRICS_INTERVAL_MS, None);
                     }
+                    set_coalesced_timer(
+                        self.hwnd,
+                        TIMER_METRICS,
+                        METRICS_INTERVAL_MS,
+                        METRICS_TOLERANCE_MS,
+                    );
                     self.snapshot = self.metrics.sample();
                     self.render();
                     return;
+                }
+
+                if self.state == PanelState::Collapsed && !self.dragging && !self.snapping {
+                    self.idle_watchdog_ticks = self.idle_watchdog_ticks.wrapping_add(1);
+                    let periodic_due = self.idle_watchdog_ticks >= RAM_PERIODIC_TRIM_TICKS;
+                    let over_ceiling = self
+                        .idle_watchdog_ticks
+                        .is_multiple_of(RAM_WATCHDOG_CHECK_TICKS)
+                        && self_private_working_set_bytes()
+                            .is_some_and(|ws| ws > RAM_SOFT_CEILING_BYTES);
+                    if periodic_due || over_ceiling {
+                        self.idle_watchdog_ticks = 0;
+                        Self::trim_working_set();
+                    }
                 }
 
                 let prev = self.snapshot;
@@ -1635,7 +1713,12 @@ unsafe extern "system" fn wnd_proc(
         let state_ref = &mut *ptr;
         AppState::register_hotkeys(hwnd);
         state_ref.render();
-        SetTimer(hwnd, TIMER_METRICS, METRICS_INTERVAL_MS, None);
+        set_coalesced_timer(
+            hwnd,
+            TIMER_METRICS,
+            METRICS_INTERVAL_MS,
+            METRICS_TOLERANCE_MS,
+        );
         SetTimer(hwnd, TIMER_INIT_TRIM, INIT_TRIM_DELAY_MS, None);
         return LRESULT(0);
     }
@@ -1786,4 +1869,23 @@ pub fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borderless_fullscreen_style_detection() {
+        // Normal maximized window has WS_CAPTION + WS_THICKFRAME.
+        assert!(!is_borderless_fullscreen_style(
+            WS_CAPTION.0 | WS_THICKFRAME.0
+        ));
+        assert!(!is_borderless_fullscreen_style(WS_CAPTION.0));
+        // Borderless fullscreen DX12/Vulkan game / F11 video.
+        assert!(is_borderless_fullscreen_style(WS_POPUP.0));
+        assert!(is_borderless_fullscreen_style(0));
+        // Child window should never count as fullscreen.
+        assert!(!is_borderless_fullscreen_style(WS_CHILD.0 | WS_POPUP.0));
+    }
 }
