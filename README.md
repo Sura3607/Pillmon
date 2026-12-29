@@ -8,10 +8,10 @@
 Written in **pure Rust + Win32 API** — no Electron, no WebView2, no background bloat.
 
 <p>
-  <img src="https://img.shields.io/badge/release-v0.1.1-3b82f6?style=flat" alt="Release v0.1.1" />
-  <img src="https://img.shields.io/badge/Private%20RAM-0.35%20MB-10b981?style=flat" alt="Private RAM 0.35 MB" />
-  <img src="https://img.shields.io/badge/Idle%20CPU-0.02%25-10b981?style=flat" alt="Idle CPU 0.02%" />
-  <img src="https://img.shields.io/badge/binary-451.5%20KB-6366f1?style=flat" alt="Binary 451.5 KB" />
+  <img src="https://img.shields.io/badge/release-v0.1.2-3b82f6?style=flat" alt="Release v0.1.2" />
+  <img src="https://img.shields.io/badge/Private%20RAM-0.33%20MB-10b981?style=flat" alt="Private RAM 0.33 MB" />
+  <img src="https://img.shields.io/badge/Idle%20CPU-0.04%25-10b981?style=flat" alt="Idle CPU 0.04%" />
+  <img src="https://img.shields.io/badge/binary-581%20KB-6366f1?style=flat" alt="Binary 581 KB" />
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat" alt="MIT License" />
 </p>
 
@@ -23,7 +23,7 @@ Written in **pure Rust + Win32 API** — no Electron, no WebView2, no background
   <img src="https://img.shields.io/badge/Zero%20WebView-10b981?style=flat" alt="Zero WebView" />
 </p>
 
-**[User Guide](./docs/GUIDE.md)** · **[Changelog](./CHANGELOG.md)** · **[Release Notes v0.1.1](./releases/v0.1.1.md)** · **[Commands](./docs/COMMANDS.md)**
+**[User Guide](./docs/GUIDE.md)** · **[Changelog](./CHANGELOG.md)** · **[Release Notes v0.1.2](./releases/v0.1.2.md)** · **[Commands](./docs/COMMANDS.md)**
 
 <br />
 
@@ -56,14 +56,14 @@ Most desktop widgets ship an entire Chromium or WebView2 runtime just to show th
 - **Gaming-safe & dual-GPU friendly:** Runs at `BelowNormal` priority + Windows 11 EcoQoS with coalescable timers, detects borderless fullscreen games directly, and reads GPU utilization via `D3DKMT` (`gdi32.dll`) without waking a sleeping discrete GPU (dGPU).
 - **Zero focus stealing:** Uses `WS_EX_NOACTIVATE` + `MA_NOACTIVATE` so clicking or dragging never interrupts your active app or game.
 
-| Metric (`--release`, 20s soak) | `pillmon v0.1.1` | Target |
+| Metric (`--release`, idle) | `pillmon v0.1.2` | Target |
 | --- | :---: | :---: |
-| Executable size | `451.5 KB` (`opt-level = 3`) | Performance-first |
-| **Private Working Set** | **`0.35 MB`** (`360 KB`, flat) | `< 5 MB` |
-| Commit / Peak Working Set | **`1.53 MB` (`0 KB` drift)** / **`8.42 MB`** | Bounded |
-| **CPU idle** | **`~0.02%`** (`BelowNormal` + EcoQoS) | `< 0.3%` |
-| Handles / Threads / GDI | **`88` / `4` / `7`** | Zero leaks |
-| Loaded DLLs (idle) | **`20`** (`shell32`/`iphlpapi`/`psapi`: `False`) | Minimal |
+| Executable size | `581.0 KB` (`opt-level = 3` + icon) | Performance-first |
+| **Private Working Set** | **`0.33 MB`** (`340 KB`) | `< 5 MB` |
+| Commit / Peak Working Set | **`1.68 MB`** / **`8.52 MB`** | Bounded |
+| **CPU idle** | **`0.04%`** (`BelowNormal` + EcoQoS) | `< 0.3%` |
+| Handles / Threads | **`88` / `4`** | Zero leaks |
+| Loaded DLLs (idle) | **`20`** (`shell32`/`iphlpapi`/`psapi`/`wic`: `False`) | Minimal |
 | Unit tests | **`17/17 passed`** | 100% |
 
 ---
@@ -120,7 +120,7 @@ Most desktop widgets ship an entire Chromium or WebView2 runtime just to show th
 | --- | --- |
 | [docs/GUIDE.md](./docs/GUIDE.md) | **Single official user guide** (always updated in place for the latest release) |
 | [CHANGELOG.md](./CHANGELOG.md) | Compact version index with links to individual release notes |
-| [releases/v0.1.1.md](./releases/v0.1.1.md) | Detailed release notes for `v0.1.1` |
+| [releases/v0.1.2.md](./releases/v0.1.2.md) | Detailed release notes for `v0.1.2` |
 | [docs/COMMANDS.md](./docs/COMMANDS.md) | PowerShell handbook for checking, testing, building, and benchmarking |
 
 ---

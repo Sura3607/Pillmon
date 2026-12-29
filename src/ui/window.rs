@@ -20,7 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowLongW,
-    GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
+    GetWindowRect, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
     TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, GWL_STYLE, IDC_ARROW, IDC_SIZEALL,
     MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE,
@@ -1839,6 +1839,8 @@ pub fn run() -> Result<()> {
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance.into(),
             lpszClassName: CLASS_NAME,
+            hIcon: LoadIconW(hinstance, PCWSTR(core::ptr::without_provenance(1)))
+                .unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };

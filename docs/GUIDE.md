@@ -1,23 +1,23 @@
 # pillmon — Official User Guide
 
-> **Current version:** `v0.1.1`  
-> ← Overview: [README.md](../README.md) · Version index: [CHANGELOG.md](../CHANGELOG.md) · Latest release notes: [v0.1.1](../releases/v0.1.1.md) · Developer commands: [COMMANDS.md](./COMMANDS.md)
+> **Current version:** `v0.1.2`  
+> ← Overview: [README.md](../README.md) · Version index: [CHANGELOG.md](../CHANGELOG.md) · Latest release notes: [v0.1.2](../releases/v0.1.2.md) · Developer commands: [COMMANDS.md](./COMMANDS.md)
 
 This file (`docs/GUIDE.md`) is the **single official living guide** for `pillmon` and is always updated in place to match the latest version.
 
 ---
 
-## 1. Verified Performance (`v0.1.1`)
+## 1. Verified Performance (`v0.1.2`)
 
-| Metric | Measured (`--release`, 20s soak) | Target |
+| Metric | Measured (`--release`, idle) | Target |
 | --- | --- | --- |
-| Executable size | `451.5 KB` (`opt-level = 3`) | Performance-first |
-| **Private Working Set** | **`0.35 MB`** (`360 KB`, flat) | `< 5 MB` |
-| Commit / Peak Working Set | **`1.53 MB` (`1564 KB`, `0 KB` drift)** / **`8.42 MB` (`8624 KB`)** | Bounded |
-| Handles / Threads / GDI | **`88` / `4` / `7`** | Zero leaks |
-| **Idle CPU** | **`~0.02%`** (`BelowNormal` + EcoQoS) | `< 0.3%` |
-| Loaded DLLs (idle) | **`20`** (`shell32`/`iphlpapi`/`psapi`: `False`) | Minimal |
-| Unit tests | **`17/17 passed`** (`0.31s`) | 100% |
+| Executable size | `581.0 KB` (`opt-level = 3` + icon) | Performance-first |
+| **Private Working Set** | **`0.33 MB`** (`340 KB`) | `< 5 MB` |
+| Commit / Peak Working Set | **`1.68 MB` (`1720 KB`)** / **`8.52 MB` (`8728 KB`)** | Bounded |
+| Handles / Threads | **`88` / `4`** | Zero leaks |
+| **Idle CPU** | **`0.04%`** (`BelowNormal` + EcoQoS) | `< 0.3%` |
+| Loaded DLLs (idle) | **`20`** (`shell32`/`iphlpapi`/`psapi`/`wic`: `False`) | Minimal |
+| Unit tests | **`17/17 passed`** (`0.32s`) | 100% |
 
 > **Gaming-safe & anti-RAM-creep safeguards:** `pillmon` runs at `BELOW_NORMAL_PRIORITY_CLASS` with Windows 11 EcoQoS (E-core preference) and `SetCoalescableTimer` background ticks. While idle and collapsed, a built-in watchdog checks self Private Working Set every `60s` against a `2.5 MB` soft ceiling and trims every `5 min`. Process scans use single-syscall `NtQuerySystemInformation` with an `8 MB` hint cap.
 
