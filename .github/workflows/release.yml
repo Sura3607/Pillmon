@@ -94,7 +94,7 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings
-          cargo test --target x86_64-pc-windows-gnu --release --locked
+          cargo test --target x86_64-pc-windows-gnu --locked
           cargo build --target x86_64-pc-windows-gnu --release --locked
 
       - name: Exclude workspace from Windows Defender

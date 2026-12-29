@@ -94,6 +94,6 @@ Optional tag check (used by release builds):
 
 **GitHub Actions workflows:**
 - **`.github/workflows/ci.yml`** (**active**): Runs on push/PR to `main` and manual dispatch.
-  - `ci-gnu`: `cargo fmt`, `clippy -D warnings`, `cargo test --release --locked`, `cargo build --release --locked`, and `scripts/perf-gate.ps1` (posts results table to GitHub Step Summary and fails on regression).
+  - `ci-gnu`: `cargo fmt`, `clippy -D warnings`, `cargo test --locked`, `cargo build --release --locked`, and `scripts/perf-gate.ps1` (posts results table to GitHub Step Summary and fails on regression).
   - `check-msvc`: Compiles and runs unit tests on `x86_64-pc-windows-msvc` (with `ilammy/msvc-dev-cmd` providing `rc.exe`).
 - **`.github/workflows/release.yml`** (**manual-only**, `workflow_dispatch`): Not triggered on tag push yet (uncomment the `push.tags` block in the file to activate). Builds `.exe`, portable `.zip`, `SHA256SUMS.txt`, Sigstore build provenance attestation, and publishes a GitHub Release using `releases/vX.Y.Z.md` when present. Includes inactive `if: false` stubs for Scoop and WinGet.

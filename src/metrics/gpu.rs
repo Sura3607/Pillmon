@@ -386,7 +386,14 @@ mod tests {
                 a.luid.HighPart, a.luid.LowPart, a.node_count
             );
         }
-        assert!(reader.adapter_count >= 1, "expected at least 1 GPU adapter");
+        if reader.adapter_count == 0 {
+            assert!(
+                std::env::var_os("CI").is_some(),
+                "expected at least 1 GPU adapter on non-CI hosts"
+            );
+            assert_eq!(reader.sample(), 0);
+            return;
+        }
         assert!(total_nodes > 0, "expected at least 1 GPU node");
         std::thread::sleep(std::time::Duration::from_millis(300));
         let util = reader.sample();
