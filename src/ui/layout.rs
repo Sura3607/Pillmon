@@ -207,6 +207,27 @@ pub fn is_on_same_monitor_as_hwnd(hwnd: HWND, other_hwnd: HWND) -> bool {
     }
 }
 
+pub fn monitor_full_rect_for_hwnd(hwnd: HWND) -> Option<MonitorBounds> {
+    let mut mi = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let r = mi.rcMonitor;
+            Some(MonitorBounds {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 pub fn compute_pos_in_rect(
     work: MonitorBounds,
     anchor: AnchorPosition,
@@ -266,17 +287,6 @@ pub fn compute_pos_in_rect(
     let max_y = (work.bottom - height - margin).max(min_y);
 
     (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
-}
-
-pub fn compute_window_pos(
-    monitor_pt: POINT,
-    anchor: AnchorPosition,
-    width: i32,
-    height: i32,
-    dpi: u32,
-) -> (i32, i32) {
-    let (work, _) = monitor_work_area_for_point(monitor_pt);
-    compute_pos_in_rect(work, anchor, width, height, dpi)
 }
 
 pub fn find_nearest_anchor_in_rect(
@@ -367,20 +377,51 @@ impl PillConfig {
     }
 
     pub fn format_config(&self) -> String {
-        let mut s = String::with_capacity(128);
-        use core::fmt::Write;
-        let _ = writeln!(s, "anchor={}", self.anchor.as_str());
-        let _ = writeln!(s, "monitor_x={}", self.monitor_x);
-        let _ = writeln!(s, "monitor_y={}", self.monitor_y);
-        let _ = writeln!(s, "has_monitor={}", if self.has_monitor { 1 } else { 0 });
-        let _ = writeln!(
-            s,
-            "vertical_on_sides={}",
-            if self.vertical_on_sides { 1 } else { 0 }
-        );
-        let _ = writeln!(s, "locked={}", if self.locked { 1 } else { 0 });
-        let _ = writeln!(s, "active_module={}", self.active_module);
-        s
+        fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+            let mut digits = [0u8; 20];
+            let mut len = 0usize;
+            if n == 0 {
+                digits[0] = b'0';
+                len = 1;
+            } else {
+                while n > 0 {
+                    digits[len] = b'0' + (n % 10) as u8;
+                    len += 1;
+                    n /= 10;
+                }
+            }
+            for i in (0..len).rev() {
+                out.push(digits[i]);
+            }
+        }
+
+        fn push_i32(out: &mut Vec<u8>, v: i32) {
+            if v < 0 {
+                out.push(b'-');
+                push_u64(out, v.unsigned_abs() as u64);
+            } else {
+                push_u64(out, v as u64);
+            }
+        }
+
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"anchor=");
+        buf.extend_from_slice(self.anchor.as_str().as_bytes());
+        buf.extend_from_slice(b"\nmonitor_x=");
+        push_i32(&mut buf, self.monitor_x);
+        buf.extend_from_slice(b"\nmonitor_y=");
+        push_i32(&mut buf, self.monitor_y);
+        buf.extend_from_slice(b"\nhas_monitor=");
+        buf.push(if self.has_monitor { b'1' } else { b'0' });
+        buf.extend_from_slice(b"\nvertical_on_sides=");
+        buf.push(if self.vertical_on_sides { b'1' } else { b'0' });
+        buf.extend_from_slice(b"\nlocked=");
+        buf.push(if self.locked { b'1' } else { b'0' });
+        buf.extend_from_slice(b"\nactive_module=");
+        push_u64(&mut buf, self.active_module as u64);
+        buf.push(b'\n');
+        // SAFETY: all appended bytes are valid ASCII.
+        unsafe { String::from_utf8_unchecked(buf) }
     }
 
     pub fn parse_config(text: &str) -> Self {

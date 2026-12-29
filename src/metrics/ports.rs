@@ -1,20 +1,52 @@
-use core::mem::size_of;
+use core::ffi::c_void;
+use core::mem::transmute;
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-    TCP_TABLE_OWNER_PID_LISTENER,
+    MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::ui::win32_raii::OwnedHandle;
+type FnGetExtendedTcpTable =
+    unsafe extern "system" fn(*mut c_void, *mut u32, i32, u32, TCP_TABLE_CLASS, u32) -> u32;
+type FnShellExecuteW =
+    unsafe extern "system" fn(HWND, PCWSTR, PCWSTR, PCWSTR, PCWSTR, i32) -> isize;
 
-use super::processes::{clean_exe_slice, eq_ascii_ignore_case_u16, MAX_APP_NAME_U16};
+static FN_GET_TCP_TABLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static FN_SHELL_EXECUTE_W: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+fn get_extended_tcp_table_fn() -> Option<FnGetExtendedTcpTable> {
+    let mut ptr = FN_GET_TCP_TABLE.load(Ordering::Acquire);
+    if ptr.is_null() {
+        unsafe {
+            let hmod = LoadLibraryW(w!("iphlpapi.dll")).ok()?;
+            let p = GetProcAddress(hmod, s!("GetExtendedTcpTable"))?;
+            ptr = p as *mut c_void;
+            FN_GET_TCP_TABLE.store(ptr, Ordering::Release);
+        }
+    }
+    unsafe { Some(transmute::<*mut c_void, FnGetExtendedTcpTable>(ptr)) }
+}
+
+fn shell_execute_w_fn() -> Option<FnShellExecuteW> {
+    let mut ptr = FN_SHELL_EXECUTE_W.load(Ordering::Acquire);
+    if ptr.is_null() {
+        unsafe {
+            let hmod = LoadLibraryW(w!("shell32.dll")).ok()?;
+            let p = GetProcAddress(hmod, s!("ShellExecuteW"))?;
+            ptr = p as *mut c_void;
+            FN_SHELL_EXECUTE_W.store(ptr, Ordering::Release);
+        }
+    }
+    unsafe { Some(transmute::<*mut c_void, FnShellExecuteW>(ptr)) }
+}
+
+use super::processes::{eq_ascii_ignore_case_u16, for_each_process_info, MAX_APP_NAME_U16};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DevPortEntry {
@@ -72,24 +104,19 @@ fn is_dev_port_candidate(port: u16, pid: u32, name: &[u16]) -> bool {
     matches!(port, 80 | 443 | 1433 | 1521 | 2000..=49151)
 }
 
-fn snapshot_pid_names() -> Vec<(u32, [u16; MAX_APP_NAME_U16], u8)> {
-    let mut map = Vec::with_capacity(64);
-    let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
-        Ok(h) => OwnedHandle(h),
-        Err(_) => return map,
-    };
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut has_entry = unsafe { Process32FirstW(snap.0, &mut entry).is_ok() };
-    while has_entry {
-        let slice = clean_exe_slice(&entry.szExeFile);
-        let mut name_u16 = [0u16; MAX_APP_NAME_U16];
-        name_u16[..slice.len()].copy_from_slice(slice);
-        map.push((entry.th32ProcessID, name_u16, slice.len() as u8));
-        has_entry = unsafe { Process32NextW(snap.0, &mut entry).is_ok() };
+fn resolve_unique_pid_names(unique_pids: &[u32]) -> Vec<(u32, [u16; MAX_APP_NAME_U16], u8)> {
+    let mut map = Vec::with_capacity(unique_pids.len());
+    if unique_pids.is_empty() {
+        return map;
     }
+    let mut sys_buf = Vec::new();
+    let _ = for_each_process_info(&mut sys_buf, |pid, _ws, _cpu, clean| {
+        if unique_pids.binary_search(&pid).is_ok() {
+            let mut name_u16 = [0u16; MAX_APP_NAME_U16];
+            name_u16[..clean.len()].copy_from_slice(clean);
+            map.push((pid, name_u16, clean.len() as u8));
+        }
+    });
     map.sort_unstable_by_key(|p| p.0);
     map
 }
@@ -108,20 +135,33 @@ fn lookup_pid_name(
     }
 }
 
-fn query_tcp_listeners(af: u32, out_pairs: &mut Vec<(u16, u32)>) {
+fn query_tcp_listeners(af: u32, buf: &mut Vec<u8>, out_pairs: &mut Vec<(u16, u32)>) {
+    let Some(get_tcp_table) = get_extended_tcp_table_fn() else {
+        return;
+    };
     let mut size: u32 = 0;
-    let _ =
-        unsafe { GetExtendedTcpTable(None, &mut size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+    let _ = unsafe {
+        get_tcp_table(
+            null_mut(),
+            &mut size,
+            0,
+            af,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
     if size == 0 {
         return;
     }
 
-    let mut buf = vec![0u8; size as usize];
+    if buf.len() < size as usize {
+        buf.resize(size as usize, 0);
+    }
     let status = unsafe {
-        GetExtendedTcpTable(
-            Some(buf.as_mut_ptr().cast()),
+        get_tcp_table(
+            buf.as_mut_ptr().cast(),
             &mut size,
-            false,
+            0,
             af,
             TCP_TABLE_OWNER_PID_LISTENER,
             0,
@@ -162,8 +202,10 @@ pub fn collect_listening_ports(dev_only: bool, limit: usize, out: &mut Vec<DevPo
     }
 
     let mut pairs: Vec<(u16, u32)> = Vec::with_capacity(64);
-    query_tcp_listeners(AF_INET.0 as u32, &mut pairs);
-    query_tcp_listeners(AF_INET6.0 as u32, &mut pairs);
+    let mut tcp_buf: Vec<u8> = Vec::new();
+    query_tcp_listeners(AF_INET.0 as u32, &mut tcp_buf, &mut pairs);
+    query_tcp_listeners(AF_INET6.0 as u32, &mut tcp_buf, &mut pairs);
+    drop(tcp_buf);
     if pairs.is_empty() {
         return;
     }
@@ -172,9 +214,22 @@ pub fn collect_listening_ports(dev_only: bool, limit: usize, out: &mut Vec<DevPo
     pairs.sort_unstable();
     pairs.dedup();
 
-    let pid_map = snapshot_pid_names();
+    // Resolve names ONLY for unique listening PIDs.
+    let mut unique_pids: Vec<u32> = Vec::with_capacity(pairs.len());
+    for &(_, pid) in &pairs {
+        if !dev_only || (pid != 0 && pid != 4) {
+            unique_pids.push(pid);
+        }
+    }
+    unique_pids.sort_unstable();
+    unique_pids.dedup();
+
+    let pid_map = resolve_unique_pid_names(&unique_pids);
     let mut filtered: Vec<DevPortEntry> = Vec::with_capacity(pairs.len().min(32));
     for (port, pid) in pairs {
+        if dev_only && (pid == 0 || pid == 4) {
+            continue;
+        }
         let (name_u16, name_len) = lookup_pid_name(&pid_map, pid);
         if dev_only && !is_dev_port_candidate(port, pid, &name_u16[..name_len as usize]) {
             continue;
@@ -220,15 +275,17 @@ pub fn open_localhost_port(port: u16) {
         pos += 1;
     }
     buf[pos] = 0; // null terminator
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(buf.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
+    if let Some(shell_exec) = shell_execute_w_fn() {
+        unsafe {
+            let _ = shell_exec(
+                HWND(null_mut()),
+                w!("open"),
+                PCWSTR(buf.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL.0,
+            );
+        }
     }
 }
 

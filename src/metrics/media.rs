@@ -1,21 +1,52 @@
 use core::ffi::c_void;
-use core::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::mem::{size_of, transmute};
+use core::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use windows::core::{s, w};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::COINIT_MULTITHREADED;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_VOLUME_DOWN, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+type FnCoInitializeEx = unsafe extern "system" fn(*const c_void, u32) -> i32;
+type FnCoUninitialize = unsafe extern "system" fn();
+
+static FN_CO_INIT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static FN_CO_UNINIT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+fn ole32_fns() -> Option<(FnCoInitializeEx, FnCoUninitialize)> {
+    let mut pi = FN_CO_INIT.load(Ordering::Acquire);
+    let mut pu = FN_CO_UNINIT.load(Ordering::Acquire);
+    if pi.is_null() || pu.is_null() {
+        unsafe {
+            let hmod = LoadLibraryW(w!("ole32.dll")).ok()?;
+            let p_init = GetProcAddress(hmod, s!("CoInitializeEx"))?;
+            let p_uninit = GetProcAddress(hmod, s!("CoUninitialize"))?;
+            pi = p_init as *mut c_void;
+            pu = p_uninit as *mut c_void;
+            FN_CO_INIT.store(pi, Ordering::Release);
+            FN_CO_UNINIT.store(pu, Ordering::Release);
+        }
+    }
+    unsafe {
+        Some((
+            transmute::<*mut c_void, FnCoInitializeEx>(pi),
+            transmute::<*mut c_void, FnCoUninitialize>(pu),
+        ))
+    }
+}
 
 pub const WM_APP_MEDIA_UPDATED: u32 = 0x8000 + 1;
 
@@ -76,16 +107,21 @@ struct ComGuard(bool);
 
 impl ComGuard {
     fn new_mta() -> Self {
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self(hr.is_ok())
+        let Some((co_init, _)) = ole32_fns() else {
+            return Self(false);
+        };
+        let hr = unsafe { co_init(null_mut(), COINIT_MULTITHREADED.0 as u32) };
+        Self(hr >= 0)
     }
 }
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
-            unsafe {
-                CoUninitialize();
+            if let Some((_, co_uninit)) = ole32_fns() {
+                unsafe {
+                    co_uninit();
+                }
             }
         }
     }

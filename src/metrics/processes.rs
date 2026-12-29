@@ -1,23 +1,178 @@
-use core::mem::size_of;
+use core::ffi::c_void;
+use core::mem::{size_of, transmute};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
+use windows::core::{s, w};
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
-use windows::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
-};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GetSystemTimeAsFileTime, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetProcessTimes, OpenProcess, TerminateProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
 };
 
 use crate::ui::win32_raii::OwnedHandle;
 
 pub const MAX_APP_NAME_U16: usize = 48;
+
+const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+const INITIAL_SYSINFO_BUF_LEN: usize = 512 * 1024;
+const MAX_SYSINFO_RETRIES: usize = 8;
+static LAST_SYSINFO_LEN: AtomicUsize = AtomicUsize::new(INITIAL_SYSINFO_BUF_LEN);
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct SystemProcessInfo {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UnicodeString,
+    base_priority: i32,
+    unique_process_id: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::offset_of!(SystemProcessInfo, working_set_private_size) == 0x08);
+    assert!(core::mem::offset_of!(SystemProcessInfo, user_time) == 0x28);
+    assert!(core::mem::offset_of!(SystemProcessInfo, kernel_time) == 0x30);
+    assert!(core::mem::offset_of!(SystemProcessInfo, image_name) == 0x38);
+    assert!(core::mem::offset_of!(SystemProcessInfo, unique_process_id) == 0x50);
+};
+
+type FnNtQuerySystemInformation = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+
+fn resolve_nt_query_system_information() -> Option<FnNtQuerySystemInformation> {
+    static CACHED: AtomicUsize = AtomicUsize::new(0);
+    let cached = CACHED.load(Ordering::Relaxed);
+    if cached != 0 {
+        return if cached == 1 {
+            None
+        } else {
+            Some(unsafe { transmute::<usize, FnNtQuerySystemInformation>(cached) })
+        };
+    }
+    let resolved = unsafe {
+        let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
+            CACHED.store(1, Ordering::Relaxed);
+            return None;
+        };
+        GetProcAddress(ntdll, s!("NtQuerySystemInformation")).map(|p| {
+            transmute::<unsafe extern "system" fn() -> isize, FnNtQuerySystemInformation>(p)
+        })
+    };
+    match resolved {
+        Some(f) => {
+            CACHED.store(f as usize, Ordering::Relaxed);
+            Some(f)
+        }
+        None => {
+            CACHED.store(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+/// Calls `NtQuerySystemInformation(SystemProcessInformation)` once into `buf` and invokes `f`
+/// for each entry with `(pid, private_ws_bytes, cpu_time_100ns, clean_exe_name)`.
+pub(crate) fn for_each_process_info<F>(buf: &mut Vec<u8>, mut f: F) -> bool
+where
+    F: FnMut(u32, u64, u64, &[u16]),
+{
+    let Some(nt_query) = resolve_nt_query_system_information() else {
+        return false;
+    };
+
+    let hint = LAST_SYSINFO_LEN.load(Ordering::Relaxed);
+    if buf.len() < hint {
+        buf.resize(hint, 0);
+    }
+
+    let mut return_len: u32 = 0;
+    let mut ok = false;
+    for _ in 0..MAX_SYSINFO_RETRIES {
+        let status = unsafe {
+            nt_query(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
+                &mut return_len,
+            )
+        };
+        if status == 0 {
+            let next_hint = (return_len as usize)
+                .saturating_add(32 * 1024)
+                .max(INITIAL_SYSINFO_BUF_LEN);
+            LAST_SYSINFO_LEN.store(next_hint, Ordering::Relaxed);
+            ok = true;
+            break;
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let needed = (return_len as usize)
+                .saturating_add(64 * 1024)
+                .max(buf.len().saturating_mul(2));
+            buf.resize(needed, 0);
+        } else {
+            return false;
+        }
+    }
+    if !ok {
+        return false;
+    }
+
+    let buf_start = buf.as_ptr() as usize;
+    let buf_end = buf_start + buf.len();
+    let mut offset = 0usize;
+    let min_hdr = size_of::<SystemProcessInfo>();
+
+    loop {
+        if offset.saturating_add(min_hdr) > buf.len() {
+            break;
+        }
+        // SAFETY: offset is bounds-checked for `SystemProcessInfo` within `buf`.
+        let info = unsafe { &*(buf.as_ptr().add(offset).cast::<SystemProcessInfo>()) };
+        let pid = info.unique_process_id as u32;
+        if pid != 0 {
+            let private_ws = info.working_set_private_size.max(0) as u64;
+            let cpu_100ns =
+                (info.kernel_time.max(0) as u64).saturating_add(info.user_time.max(0) as u64);
+            let raw_name = if !info.image_name.buffer.is_null() && info.image_name.length >= 2 {
+                let p = info.image_name.buffer as usize;
+                let byte_len = (info.image_name.length as usize) & !1;
+                if p >= buf_start && p.saturating_add(byte_len) <= buf_end && (p & 1) == 0 {
+                    unsafe { core::slice::from_raw_parts(info.image_name.buffer, byte_len / 2) }
+                } else {
+                    &[]
+                }
+            } else {
+                &[]
+            };
+            let clean = clean_exe_slice(raw_name);
+            f(pid, private_ws, cpu_100ns, clean);
+        }
+
+        if info.next_entry_offset == 0 {
+            break;
+        }
+        offset = offset.saturating_add(info.next_entry_offset as usize);
+    }
+
+    true
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppRamEntry {
@@ -58,6 +213,80 @@ struct RawGroup {
     proc_count: u16,
 }
 
+const EMPTY_SLOT: u32 = u32::MAX;
+
+/// Tiny open-addressed power-of-2 hash table for O(1) amortized app-name grouping.
+struct GroupTable {
+    groups: Vec<RawGroup>,
+    slots: Vec<u32>,
+}
+
+impl GroupTable {
+    fn with_capacity(cap: usize) -> Self {
+        let slot_cap = if cap == 0 {
+            0
+        } else {
+            (cap * 2).max(16).next_power_of_two()
+        };
+        Self {
+            groups: Vec::with_capacity(cap),
+            slots: vec![EMPTY_SLOT; slot_cap],
+        }
+    }
+
+    fn grow_slots(&mut self) {
+        let new_cap = (self.slots.len().max(16) * 2).next_power_of_two();
+        self.slots.clear();
+        self.slots.resize(new_cap, EMPTY_SLOT);
+        let mask = new_cap - 1;
+        for (idx, g) in self.groups.iter().enumerate() {
+            let mut pos = (g.hash as usize) & mask;
+            while self.slots[pos] != EMPTY_SLOT {
+                pos = (pos + 1) & mask;
+            }
+            self.slots[pos] = idx as u32;
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, slice: &[u16], metric: u64) {
+        if slice.is_empty() || metric == 0 {
+            return;
+        }
+        if self.slots.is_empty() || (self.groups.len() + 1) * 2 >= self.slots.len() {
+            self.grow_slots();
+        }
+        let hash = hash_ascii_ignore_case_u16(slice);
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == EMPTY_SLOT {
+                let idx = self.groups.len() as u32;
+                let mut name_u16 = [0u16; MAX_APP_NAME_U16];
+                name_u16[..slice.len()].copy_from_slice(slice);
+                self.groups.push(RawGroup {
+                    hash,
+                    name_u16,
+                    name_len: slice.len() as u8,
+                    metric,
+                    proc_count: 1,
+                });
+                self.slots[pos] = idx;
+                return;
+            }
+            let g = &mut self.groups[slot as usize];
+            if g.hash == hash && eq_ascii_ignore_case_u16(&g.name_u16[..g.name_len as usize], slice)
+            {
+                g.metric = g.metric.saturating_add(metric);
+                g.proc_count = g.proc_count.saturating_add(1);
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
 #[inline]
 fn ft_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
@@ -66,65 +295,6 @@ fn ft_to_u64(ft: FILETIME) -> u64 {
 #[inline]
 fn now_100ns() -> u64 {
     ft_to_u64(unsafe { GetSystemTimeAsFileTime() })
-}
-
-fn read_process_private_ws(pid: u32) -> Option<u64> {
-    if pid == 0 {
-        return None;
-    }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
-    let handle = OwnedHandle(handle);
-
-    let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-        ..Default::default()
-    };
-    let ok_ex2 = unsafe {
-        GetProcessMemoryInfo(
-            handle.0,
-            (&mut ex2 as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
-            size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-        )
-    };
-    if ok_ex2.is_ok() {
-        return Some(ex2.PrivateWorkingSetSize as u64);
-    }
-
-    let mut basic = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    let ok_basic = unsafe {
-        GetProcessMemoryInfo(
-            handle.0,
-            &mut basic,
-            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        )
-    };
-    if ok_basic.is_ok() {
-        return Some(basic.WorkingSetSize as u64);
-    }
-
-    None
-}
-
-fn read_process_cpu_time_100ns(pid: u32) -> Option<u64> {
-    if pid == 0 {
-        return None;
-    }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
-    let handle = OwnedHandle(handle);
-
-    let mut create = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    if unsafe { GetProcessTimes(handle.0, &mut create, &mut exit, &mut kernel, &mut user).is_ok() }
-    {
-        Some(ft_to_u64(kernel).saturating_add(ft_to_u64(user)))
-    } else {
-        None
-    }
 }
 
 #[inline]
@@ -170,56 +340,25 @@ pub fn clean_exe_slice(sz_exe: &[u16]) -> &[u16] {
 }
 
 /// On-demand process scanner. Must ONLY be called when expanded.
-/// Zero `String` heap allocations: groups and returns fixed UTF-16 buffers.
+/// Uses single-syscall `NtQuerySystemInformation` and zero `String` heap allocations.
 pub fn collect_top_ram_apps(limit: usize, out: &mut Vec<AppRamEntry>) {
     out.clear();
     if limit == 0 {
         return;
     }
 
-    let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
-        Ok(h) => OwnedHandle(h),
-        Err(_) => return,
-    };
-
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-
-    let mut has_entry = unsafe { Process32FirstW(snap.0, &mut entry).is_ok() };
-    let mut groups: Vec<RawGroup> = Vec::with_capacity(64);
-
-    while has_entry {
-        let pid = entry.th32ProcessID;
-        if let Some(bytes) = read_process_private_ws(pid) {
-            if bytes > 0 {
-                let slice = clean_exe_slice(&entry.szExeFile);
-                if !slice.is_empty() {
-                    let hash = hash_ascii_ignore_case_u16(slice);
-                    if let Some(g) = groups.iter_mut().find(|g| {
-                        g.hash == hash
-                            && eq_ascii_ignore_case_u16(&g.name_u16[..g.name_len as usize], slice)
-                    }) {
-                        g.metric = g.metric.saturating_add(bytes);
-                        g.proc_count = g.proc_count.saturating_add(1);
-                    } else {
-                        let mut name_u16 = [0u16; MAX_APP_NAME_U16];
-                        name_u16[..slice.len()].copy_from_slice(slice);
-                        groups.push(RawGroup {
-                            hash,
-                            name_u16,
-                            name_len: slice.len() as u8,
-                            metric: bytes,
-                            proc_count: 1,
-                        });
-                    }
-                }
-            }
+    let mut sys_buf = Vec::new();
+    let mut table = GroupTable::with_capacity(64);
+    if !for_each_process_info(&mut sys_buf, |_pid, private_ws, _cpu_100ns, clean| {
+        if private_ws > 0 {
+            table.add(clean, private_ws);
         }
-        has_entry = unsafe { Process32NextW(snap.0, &mut entry).is_ok() };
+    }) {
+        return;
     }
+    drop(sys_buf);
 
+    let mut groups = table.groups;
     groups.sort_unstable_by_key(|a| core::cmp::Reverse(a.metric));
     for g in groups.into_iter().take(limit) {
         out.push(AppRamEntry {
@@ -234,6 +373,7 @@ pub fn collect_top_ram_apps(limit: usize, out: &mut Vec<AppRamEntry>) {
 /// On-demand per-app CPU tracker. Holds zero heap memory when collapsed via `reset()`.
 pub struct CpuProcessTracker {
     prev_times: Vec<(u32, u64)>,
+    sys_buf: Vec<u8>,
     prev_wall_100ns: u64,
     num_cpus: u64,
 }
@@ -246,6 +386,7 @@ impl CpuProcessTracker {
         }
         Self {
             prev_times: Vec::new(),
+            sys_buf: Vec::new(),
             prev_wall_100ns: 0,
             num_cpus: (sys.dwNumberOfProcessors as u64).max(1),
         }
@@ -253,6 +394,7 @@ impl CpuProcessTracker {
 
     pub fn reset(&mut self) {
         self.prev_times = Vec::new();
+        self.sys_buf = Vec::new();
         self.prev_wall_100ns = 0;
     }
 
@@ -268,11 +410,6 @@ impl CpuProcessTracker {
             return false;
         }
 
-        let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
-            Ok(h) => OwnedHandle(h),
-            Err(_) => return false,
-        };
-
         let now = now_100ns();
         let has_baseline = self.prev_wall_100ns > 0 && now > self.prev_wall_100ns;
         let wall_denom = if has_baseline {
@@ -282,52 +419,22 @@ impl CpuProcessTracker {
         };
 
         let mut curr_times: Vec<(u32, u64)> = Vec::with_capacity(self.prev_times.len().max(64));
-        let mut groups: Vec<RawGroup> = Vec::with_capacity(if has_baseline { 48 } else { 0 });
+        let mut table = GroupTable::with_capacity(if has_baseline { 48 } else { 0 });
 
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut has_entry = unsafe { Process32FirstW(snap.0, &mut entry).is_ok() };
-
-        while has_entry {
-            let pid = entry.th32ProcessID;
-            if let Some(cpu_100ns) = read_process_cpu_time_100ns(pid) {
-                curr_times.push((pid, cpu_100ns));
-                if has_baseline && wall_denom > 0 {
-                    if let Ok(idx) = self.prev_times.binary_search_by_key(&pid, |p| p.0) {
-                        let prev = self.prev_times[idx].1;
-                        let delta = cpu_100ns.saturating_sub(prev);
-                        if delta > 0 {
-                            let slice = clean_exe_slice(&entry.szExeFile);
-                            if !slice.is_empty() {
-                                let hash = hash_ascii_ignore_case_u16(slice);
-                                if let Some(g) = groups.iter_mut().find(|g| {
-                                    g.hash == hash
-                                        && eq_ascii_ignore_case_u16(
-                                            &g.name_u16[..g.name_len as usize],
-                                            slice,
-                                        )
-                                }) {
-                                    g.metric = g.metric.saturating_add(delta);
-                                    g.proc_count = g.proc_count.saturating_add(1);
-                                } else {
-                                    let mut name_u16 = [0u16; MAX_APP_NAME_U16];
-                                    name_u16[..slice.len()].copy_from_slice(slice);
-                                    groups.push(RawGroup {
-                                        hash,
-                                        name_u16,
-                                        name_len: slice.len() as u8,
-                                        metric: delta,
-                                        proc_count: 1,
-                                    });
-                                }
-                            }
-                        }
+        let prev_times = &self.prev_times;
+        let ok = for_each_process_info(&mut self.sys_buf, |pid, _private_ws, cpu_100ns, clean| {
+            curr_times.push((pid, cpu_100ns));
+            if has_baseline && wall_denom > 0 {
+                if let Ok(idx) = prev_times.binary_search_by_key(&pid, |p| p.0) {
+                    let delta = cpu_100ns.saturating_sub(prev_times[idx].1);
+                    if delta > 0 {
+                        table.add(clean, delta);
                     }
                 }
             }
-            has_entry = unsafe { Process32NextW(snap.0, &mut entry).is_ok() };
+        });
+        if !ok {
+            return false;
         }
 
         curr_times.sort_unstable_by_key(|p| p.0);
@@ -338,6 +445,7 @@ impl CpuProcessTracker {
             return false;
         }
 
+        let mut groups = table.groups;
         groups.sort_unstable_by_key(|a| core::cmp::Reverse(a.metric));
         for g in groups.into_iter().take(limit) {
             // Convert delta ticks into tenths of a percent (0..=1000).
@@ -372,27 +480,74 @@ pub fn terminate_app_by_name_u16(target_name: &[u16]) -> usize {
         return 0;
     }
     let self_pid = unsafe { GetCurrentProcessId() };
-    let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
-        Ok(h) => OwnedHandle(h),
-        Err(_) => return 0,
-    };
-
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut has_entry = unsafe { Process32FirstW(snap.0, &mut entry).is_ok() };
+    let mut sys_buf = Vec::new();
     let mut killed = 0usize;
-
-    while has_entry {
-        let pid = entry.th32ProcessID;
-        if pid != 0 && pid != 4 && pid != self_pid {
-            let slice = clean_exe_slice(&entry.szExeFile);
-            if eq_ascii_ignore_case_u16(slice, target_name) && terminate_pid(pid) {
-                killed += 1;
-            }
+    let _ = for_each_process_info(&mut sys_buf, |pid, _ws, _cpu, clean| {
+        if pid != 0
+            && pid != 4
+            && pid != self_pid
+            && eq_ascii_ignore_case_u16(clean, target_name)
+            && terminate_pid(pid)
+        {
+            killed += 1;
         }
-        has_entry = unsafe { Process32NextW(snap.0, &mut entry).is_ok() };
-    }
+    });
     killed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::transmute;
+    use windows::core::{s, w};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::ProcessStatus::{
+        PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    type FnK32GetProcessMemoryInfo =
+        unsafe extern "system" fn(HANDLE, *mut PROCESS_MEMORY_COUNTERS, u32) -> i32;
+
+    #[test]
+    fn nt_query_private_ws_matches_get_process_memory_info() {
+        let self_pid = unsafe { GetCurrentProcessId() };
+        let mut sys_buf = Vec::new();
+        let mut nt_private_ws: Option<u64> = None;
+
+        let ok = for_each_process_info(&mut sys_buf, |pid, private_ws, _cpu, _clean| {
+            if pid == self_pid {
+                nt_private_ws = Some(private_ws);
+            }
+        });
+        assert!(ok, "NtQuerySystemInformation failed");
+        let nt_ws = nt_private_ws.expect("current PID missing from NtQuerySystemInformation");
+
+        let hmod = unsafe { LoadLibraryW(w!("kernel32.dll")) }.expect("load kernel32.dll");
+        let p = unsafe { GetProcAddress(hmod, s!("K32GetProcessMemoryInfo")) }
+            .expect("resolve K32GetProcessMemoryInfo");
+        let get_pm_info: FnK32GetProcessMemoryInfo = unsafe { transmute(p) };
+
+        let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            ..Default::default()
+        };
+        let pm_ok = unsafe {
+            get_pm_info(
+                GetCurrentProcess(),
+                (&mut ex2 as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
+                size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            )
+        };
+        assert!(pm_ok != 0, "K32GetProcessMemoryInfo EX2 failed");
+        let api_ws = ex2.PrivateWorkingSetSize as u64;
+
+        let diff = nt_ws.abs_diff(api_ws);
+        let tol = (api_ws / 10).max(512 * 1024); // within 10% or 512 KB
+        assert!(
+            diff <= tol,
+            "WorkingSetPrivateSize mismatch: nt={nt_ws}, ex2={api_ws}, diff={diff}, tol={tol}"
+        );
+    }
 }

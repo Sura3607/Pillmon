@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 use super::layout::scale_px;
 use super::win32_raii::{OwnedBitmap, OwnedDc, OwnedFont};
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Rgba {
     pub r: u8,
     pub g: u8,
@@ -148,6 +148,8 @@ struct DibSurface {
     bitmap: OwnedBitmap,
     hdc: OwnedDc,
     old_obj: HGDIOBJ,
+    default_font: HGDIOBJ,
+    current_font: HFONT,
     bits: *mut u32,
     width: i32,
     height: i32,
@@ -195,10 +197,35 @@ impl DibSurface {
             bitmap: OwnedBitmap(hbmp),
             hdc,
             old_obj,
+            default_font: HGDIOBJ(null_mut()),
+            current_font: HFONT(null_mut()),
             bits: bits_ptr as *mut u32,
             width: w,
             height: h,
         })
+    }
+
+    #[inline]
+    fn select_font(&mut self, font: HFONT) {
+        if self.current_font == font {
+            return;
+        }
+        let prev = unsafe { SelectObject(self.hdc.0, HGDIOBJ(font.0)) };
+        if self.default_font.is_invalid() {
+            self.default_font = prev;
+        }
+        self.current_font = font;
+    }
+
+    #[inline]
+    fn reset_font(&mut self) {
+        if !self.default_font.is_invalid() {
+            unsafe {
+                SelectObject(self.hdc.0, self.default_font);
+            }
+            self.default_font = HGDIOBJ(null_mut());
+            self.current_font = HFONT(null_mut());
+        }
     }
 
     #[inline]
@@ -216,6 +243,7 @@ impl DibSurface {
 
 impl Drop for DibSurface {
     fn drop(&mut self) {
+        self.reset_font();
         if !self.hdc.0.is_invalid() && !self.old_obj.is_invalid() {
             unsafe {
                 SelectObject(self.hdc.0, self.old_obj);
@@ -225,10 +253,20 @@ impl Drop for DibSurface {
     }
 }
 
+struct PillCache {
+    w: i32,
+    h: i32,
+    radius_bits: u32,
+    bg: Rgba,
+    border: Rgba,
+    pixels: Vec<u32>,
+}
+
 pub struct Canvas {
     surface: Option<DibSurface>,
     // Single-row text scratch surface to avoid duplicating the full window DIBSection.
     text_scratch: Option<DibSurface>,
+    pill_cache: Option<PillCache>,
     view_w: i32,
     view_h: i32,
 }
@@ -238,8 +276,16 @@ impl Canvas {
         Self {
             surface: None,
             text_scratch: None,
+            pill_cache: None,
             view_w: 0,
             view_h: 0,
+        }
+    }
+
+    /// Deselects any cached HFONT from the scratch DC before fonts are deleted or recreated.
+    pub fn reset_font_cache(&mut self) {
+        if let Some(scratch) = self.text_scratch.as_mut() {
+            scratch.reset_font();
         }
     }
 
@@ -290,6 +336,11 @@ impl Canvas {
         if scratch_mismatch {
             self.text_scratch = None;
         }
+        if let Some(cache) = self.pill_cache.as_ref() {
+            if cache.w > w || cache.h > h {
+                self.pill_cache = None;
+            }
+        }
         self.view_w = w;
         self.view_h = h;
     }
@@ -325,6 +376,27 @@ impl Canvas {
         (af << 24) | (pr << 16) | (pg << 8) | pb
     }
 
+    #[inline(always)]
+    fn prepare_src(r: u8, g: u8, b: u8, src_a: u8) -> (u32, u32, u32) {
+        let sa = src_a as u32;
+        let inv = 255 - sa;
+        let sr = Self::div255(r as u32 * sa);
+        let sg = Self::div255(g as u32 * sa);
+        let sb = Self::div255(b as u32 * sa);
+        (inv, (sr << 16) | sb, (sa << 16) | sg)
+    }
+
+    #[inline(always)]
+    fn blend_premul_swar(dst: u32, inv: u32, src_rb: u32, src_ag: u32) -> u32 {
+        let dst_rb = dst & 0x00FF_00FF;
+        let dst_ag = (dst >> 8) & 0x00FF_00FF;
+        let t_rb = dst_rb * inv + 0x0080_0080;
+        let t_ag = dst_ag * inv + 0x0080_0080;
+        let out_rb = src_rb + (((t_rb + ((t_rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF);
+        let out_ag = src_ag + (((t_ag + ((t_ag >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF);
+        out_rb | (out_ag << 8)
+    }
+
     #[inline]
     fn blend_premul(dst: u32, r: u8, g: u8, b: u8, src_a: u8) -> u32 {
         if src_a == 0 {
@@ -333,24 +405,8 @@ impl Canvas {
         if src_a == 255 {
             return Self::pack_premul(r, g, b, 255);
         }
-        let sa = src_a as u32;
-        let inv = 255 - sa;
-
-        let da = (dst >> 24) & 0xFF;
-        let dr = (dst >> 16) & 0xFF;
-        let dg = (dst >> 8) & 0xFF;
-        let db = dst & 0xFF;
-
-        let sr = Self::div255(r as u32 * sa);
-        let sg = Self::div255(g as u32 * sa);
-        let sb = Self::div255(b as u32 * sa);
-
-        let oa = (sa + Self::div255(da * inv)).min(255);
-        let or = (sr + Self::div255(dr * inv)).min(255);
-        let og = (sg + Self::div255(dg * inv)).min(255);
-        let ob = (sb + Self::div255(db * inv)).min(255);
-
-        (oa << 24) | (or << 16) | (og << 8) | ob
+        let (inv, src_rb, src_ag) = Self::prepare_src(r, g, b, src_a);
+        Self::blend_premul_swar(dst, inv, src_rb, src_ag)
     }
 
     #[inline]
@@ -385,8 +441,35 @@ impl Canvas {
             return;
         };
         let stride = surf.width as usize;
-        let pixels = surf.as_slice_mut();
+        let vw_u = vw as usize;
+        let vh_u = vh as usize;
+        let radius_bits = radius.to_bits();
 
+        // Fast path: reuse cached SDF pill background via memcpy.
+        if let Some(cache) = self.pill_cache.as_ref() {
+            if cache.w == vw
+                && cache.h == vh
+                && cache.radius_bits == radius_bits
+                && cache.bg == bg
+                && cache.border == border
+            {
+                let pixels = surf.as_slice_mut();
+                if stride == vw_u {
+                    let len = vw_u * vh_u;
+                    pixels[..len].copy_from_slice(&cache.pixels[..len]);
+                } else {
+                    for y in 0..vh_u {
+                        let dst_off = y * stride;
+                        let src_off = y * vw_u;
+                        pixels[dst_off..dst_off + vw_u]
+                            .copy_from_slice(&cache.pixels[src_off..src_off + vw_u]);
+                    }
+                }
+                return;
+            }
+        }
+
+        let pixels = surf.as_slice_mut();
         let cx = vw as f32 * 0.5;
         let cy = vh as f32 * 0.5;
         let hx = (vw as f32 * 0.5) - 0.5;
@@ -450,6 +533,34 @@ impl Canvas {
                 }
             }
         }
+
+        // Store freshly rasterized pill background in cache (reusing Vec allocation).
+        let needed = vw_u * vh_u;
+        let cache = self.pill_cache.get_or_insert_with(|| PillCache {
+            w: 0,
+            h: 0,
+            radius_bits: 0,
+            bg,
+            border,
+            pixels: Vec::with_capacity(needed),
+        });
+        cache.w = vw;
+        cache.h = vh;
+        cache.radius_bits = radius_bits;
+        cache.bg = bg;
+        cache.border = border;
+        cache.pixels.clear();
+        if stride == vw_u {
+            cache.pixels.extend_from_slice(&pixels[..needed]);
+        } else {
+            cache.pixels.reserve(needed);
+            for y in 0..vh_u {
+                let src_off = y * stride;
+                cache
+                    .pixels
+                    .extend_from_slice(&pixels[src_off..src_off + vw_u]);
+            }
+        }
     }
 
     pub fn fill_rounded_rect(&mut self, rect: RectPx, radius: f32, color: Rgba) {
@@ -476,10 +587,112 @@ impl Canvas {
         let hy = rect.h as f32 * 0.5;
         let r = radius.min(hx).min(hy).max(0.0);
 
-        let left_inner = (rect.x as f32 + r + 1.0).ceil() as i32;
-        let right_inner = ((rect.x + rect.w) as f32 - r - 1.0).floor() as i32;
+        let is_opaque = color.a == 255;
+        let packed = if is_opaque {
+            Self::pack_premul(color.r, color.g, color.b, 255)
+        } else {
+            0
+        };
+        let (inv, src_rb, src_ag) = Self::prepare_src(color.r, color.g, color.b, color.a);
 
         let pixels = surf.as_slice_mut();
+        let unclipped =
+            x0 == rect.x && y0 == rect.y && x1 == rect.x + rect.w && y1 == rect.y + rect.h;
+
+        if unclipped {
+            let corner_x = (r.ceil() as i32 + 1).min(rect.w / 2);
+            let corner_y = (r.ceil() as i32 + 1).min(rect.h / 2);
+            let rx_end = rect.x + rect.w - 1;
+            let ry_end = rect.y + rect.h - 1;
+
+            // Top & bottom rounded rows with 4-way corner symmetry.
+            for dy in 0..corner_y {
+                let y_top = rect.y + dy;
+                let y_bot = ry_end - dy;
+                let py = y_top as f32 + 0.5;
+                let top_off = y_top as usize * stride;
+                let bot_off = y_bot as usize * stride;
+
+                for dx in 0..corner_x {
+                    let x_left = rect.x + dx;
+                    let x_right = rx_end - dx;
+                    let d = Self::rounded_rect_sdf(x_left as f32 + 0.5, py, cx, cy, hx, hy, r);
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (color.a as f32 * cov).round() as u8;
+                        let tl = top_off + x_left as usize;
+                        pixels[tl] = Self::blend_premul(pixels[tl], color.r, color.g, color.b, a);
+                        if x_right != x_left {
+                            let tr = top_off + x_right as usize;
+                            pixels[tr] =
+                                Self::blend_premul(pixels[tr], color.r, color.g, color.b, a);
+                        }
+                        if y_bot != y_top {
+                            let bl = bot_off + x_left as usize;
+                            pixels[bl] =
+                                Self::blend_premul(pixels[bl], color.r, color.g, color.b, a);
+                            if x_right != x_left {
+                                let br = bot_off + x_right as usize;
+                                pixels[br] =
+                                    Self::blend_premul(pixels[br], color.r, color.g, color.b, a);
+                            }
+                        }
+                    }
+                }
+
+                // Flat horizontal span between corners.
+                let mid_s = (rect.x + corner_x) as usize;
+                let mid_e = (rect.x + rect.w - corner_x) as usize;
+                if mid_s < mid_e {
+                    let d_mid = Self::rounded_rect_sdf(cx, py, cx, cy, hx, hy, r);
+                    let cov = (0.5 - d_mid).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (color.a as f32 * cov).round() as u8;
+                        if a == 255 {
+                            pixels[top_off + mid_s..top_off + mid_e].fill(packed);
+                            if y_bot != y_top {
+                                pixels[bot_off + mid_s..bot_off + mid_e].fill(packed);
+                            }
+                        } else {
+                            let (m_inv, m_rb, m_ag) =
+                                Self::prepare_src(color.r, color.g, color.b, a);
+                            for px in &mut pixels[top_off + mid_s..top_off + mid_e] {
+                                *px = Self::blend_premul_swar(*px, m_inv, m_rb, m_ag);
+                            }
+                            if y_bot != y_top {
+                                for px in &mut pixels[bot_off + mid_s..bot_off + mid_e] {
+                                    *px = Self::blend_premul_swar(*px, m_inv, m_rb, m_ag);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Middle flat rows: solid horizontal spans with zero SDF calls.
+            let mid_y_start = rect.y + corner_y;
+            let mid_y_end = rect.y + rect.h - corner_y;
+            let xs = rect.x as usize;
+            let xe = (rect.x + rect.w) as usize;
+            if is_opaque {
+                for y in mid_y_start..mid_y_end {
+                    let row_off = y as usize * stride;
+                    pixels[row_off + xs..row_off + xe].fill(packed);
+                }
+            } else {
+                for y in mid_y_start..mid_y_end {
+                    let row_off = y as usize * stride;
+                    for px in &mut pixels[row_off + xs..row_off + xe] {
+                        *px = Self::blend_premul_swar(*px, inv, src_rb, src_ag);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Clipped fallback with flat horizontal span fast path.
+        let left_inner = (rect.x as f32 + r + 1.0).ceil() as i32;
+        let right_inner = ((rect.x + rect.w) as f32 - r - 1.0).floor() as i32;
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             let row_off = y as usize * stride;
@@ -498,10 +711,13 @@ impl Canvas {
                         pixels[idx] = Self::blend_premul(pixels[idx], color.r, color.g, color.b, a);
                     }
                 }
-                for x in l_end..r_start {
-                    let idx = row_off + x as usize;
-                    pixels[idx] =
-                        Self::blend_premul(pixels[idx], color.r, color.g, color.b, color.a);
+                let span = &mut pixels[row_off + l_end as usize..row_off + r_start as usize];
+                if is_opaque {
+                    span.fill(packed);
+                } else {
+                    for px in span {
+                        *px = Self::blend_premul_swar(*px, inv, src_rb, src_ag);
+                    }
                 }
                 for x in r_start..x1 {
                     let d = Self::rounded_rect_sdf(x as f32 + 0.5, py, cx, cy, hx, hy, r);
@@ -543,12 +759,22 @@ impl Canvas {
             return;
         }
         let stride = surf.width as usize;
+        let xs = x0 as usize;
+        let xe = x1 as usize;
         let pixels = surf.as_slice_mut();
-        for y in y0..y1 {
-            let row_off = y as usize * stride;
-            for x in x0..x1 {
-                let idx = row_off + x as usize;
-                pixels[idx] = Self::blend_premul(pixels[idx], color.r, color.g, color.b, color.a);
+        if color.a == 255 {
+            let packed = Self::pack_premul(color.r, color.g, color.b, 255);
+            for y in y0..y1 {
+                let row_off = y as usize * stride;
+                pixels[row_off + xs..row_off + xe].fill(packed);
+            }
+        } else {
+            let (inv, src_rb, src_ag) = Self::prepare_src(color.r, color.g, color.b, color.a);
+            for y in y0..y1 {
+                let row_off = y as usize * stride;
+                for px in &mut pixels[row_off + xs..row_off + xe] {
+                    *px = Self::blend_premul_swar(*px, inv, src_rb, src_ag);
+                }
             }
         }
     }
@@ -564,12 +790,20 @@ impl Canvas {
         }
         let sx = x1.max(0);
         let ex = x2.min(vw);
-        let stride = surf.width;
+        if sx >= ex {
+            return;
+        }
+        let stride = surf.width as usize;
         let pixels = surf.as_slice_mut();
-        let row_off = (y * stride) as usize;
-        for x in sx..ex {
-            let idx = row_off + x as usize;
-            pixels[idx] = Self::blend_premul(pixels[idx], color.r, color.g, color.b, color.a);
+        let row_off = y as usize * stride;
+        let span = &mut pixels[row_off + sx as usize..row_off + ex as usize];
+        if color.a == 255 {
+            span.fill(Self::pack_premul(color.r, color.g, color.b, 255));
+        } else {
+            let (inv, src_rb, src_ag) = Self::prepare_src(color.r, color.g, color.b, color.a);
+            for px in span {
+                *px = Self::blend_premul_swar(*px, inv, src_rb, src_ag);
+            }
         }
     }
 
@@ -602,18 +836,22 @@ impl Canvas {
             return;
         };
 
-        let s_stride = surf.width;
-        let m_stride = scratch.width;
+        let s_stride = surf.width as usize;
+        let m_stride = scratch.width as usize;
         let m_height = scratch.height;
 
         // Clear target region in scratch surface to black (0x00000000)
         {
             let m_pixels = scratch.as_slice_mut();
-            let clear_w = rect.w.min(m_stride) as usize;
-            let clear_h = rect.h.min(m_height);
-            for y in 0..clear_h {
-                let row = (y * m_stride) as usize;
-                m_pixels[row..row + clear_w].fill(0);
+            let clear_w = (rect.w as usize).min(m_stride);
+            let clear_h = rect.h.min(m_height) as usize;
+            if clear_w == m_stride {
+                m_pixels[..clear_h * m_stride].fill(0);
+            } else {
+                for y in 0..clear_h {
+                    let row = y * m_stride;
+                    m_pixels[row..row + clear_w].fill(0);
+                }
             }
         }
 
@@ -624,32 +862,73 @@ impl Canvas {
             bottom: rect.h,
         };
 
+        scratch.select_font(font);
         unsafe {
-            let prev_font = SelectObject(scratch.hdc.0, HGDIOBJ(font.0));
             let slice =
                 core::slice::from_raw_parts_mut(text_utf16.as_ptr() as *mut u16, text_utf16.len());
             DrawTextW(scratch.hdc.0, slice, &mut local_rect, align_flags);
-            SelectObject(scratch.hdc.0, prev_font);
         }
 
         let m_pixels = scratch.as_slice();
         let s_pixels = surf.as_slice_mut();
-        for dy in dst_y0..dst_y1 {
-            let sy = dy - rect.y;
-            let s_row = (dy * s_stride) as usize;
-            let m_row = (sy * m_stride) as usize;
-            for dx in dst_x0..dst_x1 {
-                let sx = dx - rect.x;
-                let mp = m_pixels[m_row + sx as usize];
-                if mp == 0 {
-                    continue;
+        let cr = color.r;
+        let cg = color.g;
+        let cb = color.b;
+        let ca = color.a as u32;
+        let span_len = (dst_x1 - dst_x0) as usize;
+        let sx_start = (dst_x0 - rect.x) as usize;
+        let dx_start = dst_x0 as usize;
+
+        if ca == 255 {
+            let cr_u = cr as u32;
+            let cg_u = cg as u32;
+            let cb_u = cb as u32;
+            for dy in dst_y0..dst_y1 {
+                let sy = (dy - rect.y) as usize;
+                let s_row = dy as usize * s_stride + dx_start;
+                let m_row = sy * m_stride + sx_start;
+                let m_slice = &m_pixels[m_row..m_row + span_len];
+                let s_slice = &mut s_pixels[s_row..s_row + span_len];
+                for (mp, sp) in m_slice.iter().zip(s_slice.iter_mut()) {
+                    let cov = *mp & 0xFF;
+                    if cov == 0 {
+                        continue;
+                    }
+                    if cov == 255 {
+                        *sp = (255 << 24) | (cr_u << 16) | (cg_u << 8) | cb_u;
+                    } else {
+                        let inv = 255 - cov;
+                        let sr = Self::div255(cr_u * cov);
+                        let sg = Self::div255(cg_u * cov);
+                        let sb = Self::div255(cb_u * cov);
+                        *sp = Self::blend_premul_swar(*sp, inv, (sr << 16) | sb, (cov << 16) | sg);
+                    }
                 }
-                let cov = mp & 0xFF;
-                let eff_a = Self::div255(cov * color.a as u32);
-                if eff_a > 0 {
-                    let s_idx = s_row + dx as usize;
-                    s_pixels[s_idx] =
-                        Self::blend_premul(s_pixels[s_idx], color.r, color.g, color.b, eff_a as u8);
+            }
+        } else {
+            let cr_u = cr as u32;
+            let cg_u = cg as u32;
+            let cb_u = cb as u32;
+            for dy in dst_y0..dst_y1 {
+                let sy = (dy - rect.y) as usize;
+                let s_row = dy as usize * s_stride + dx_start;
+                let m_row = sy * m_stride + sx_start;
+                let m_slice = &m_pixels[m_row..m_row + span_len];
+                let s_slice = &mut s_pixels[s_row..s_row + span_len];
+                for (mp, sp) in m_slice.iter().zip(s_slice.iter_mut()) {
+                    let cov = *mp & 0xFF;
+                    if cov == 0 {
+                        continue;
+                    }
+                    let eff_a = Self::div255(cov * ca);
+                    if eff_a > 0 {
+                        let inv = 255 - eff_a;
+                        let sr = Self::div255(cr_u * eff_a);
+                        let sg = Self::div255(cg_u * eff_a);
+                        let sb = Self::div255(cb_u * eff_a);
+                        *sp =
+                            Self::blend_premul_swar(*sp, inv, (sr << 16) | sb, (eff_a << 16) | sg);
+                    }
                 }
             }
         }

@@ -1,16 +1,53 @@
+use core::ffi::c_void;
+use core::mem::transmute;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
-use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows::core::{s, w};
+use windows::Win32::Foundation::WIN32_ERROR;
+use windows::Win32::NetworkManagement::IpHelper::MIB_IF_TABLE2;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::GetTickCount;
 
-struct OwnedMibTable(*mut MIB_IF_TABLE2);
+type FnGetIfTable2 = unsafe extern "system" fn(*mut *mut MIB_IF_TABLE2) -> WIN32_ERROR;
+type FnFreeMibTable = unsafe extern "system" fn(*const c_void);
+
+static FN_GET_IF_TABLE2: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static FN_FREE_MIB_TABLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+fn iphlp_net_fns() -> Option<(FnGetIfTable2, FnFreeMibTable)> {
+    let mut g = FN_GET_IF_TABLE2.load(Ordering::Acquire);
+    let mut f = FN_FREE_MIB_TABLE.load(Ordering::Acquire);
+    if g.is_null() || f.is_null() {
+        unsafe {
+            let hmod = LoadLibraryW(w!("iphlpapi.dll")).ok()?;
+            let pg = GetProcAddress(hmod, s!("GetIfTable2"))?;
+            let pf = GetProcAddress(hmod, s!("FreeMibTable"))?;
+            g = pg as *mut c_void;
+            f = pf as *mut c_void;
+            FN_GET_IF_TABLE2.store(g, Ordering::Release);
+            FN_FREE_MIB_TABLE.store(f, Ordering::Release);
+        }
+    }
+    unsafe {
+        Some((
+            transmute::<*mut c_void, FnGetIfTable2>(g),
+            transmute::<*mut c_void, FnFreeMibTable>(f),
+        ))
+    }
+}
+
+struct OwnedMibTable {
+    ptr: *mut MIB_IF_TABLE2,
+    free_fn: FnFreeMibTable,
+}
 
 impl Drop for OwnedMibTable {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.ptr.is_null() {
             unsafe {
-                FreeMibTable(self.0.cast());
+                (self.free_fn)(self.ptr.cast());
             }
         }
     }
@@ -64,13 +101,17 @@ impl NetReader {
     }
 
     fn read_totals() -> Option<(u64, u64)> {
+        let (get_if_table2, free_mib_table) = iphlp_net_fns()?;
         let mut ptr: *mut MIB_IF_TABLE2 = null_mut();
-        let err = unsafe { GetIfTable2(&mut ptr) };
+        let err = unsafe { get_if_table2(&mut ptr) };
         if err.0 != 0 || ptr.is_null() {
             return None;
         }
-        let table = OwnedMibTable(ptr);
-        let tbl_ref = unsafe { &*table.0 };
+        let table = OwnedMibTable {
+            ptr,
+            free_fn: free_mib_table,
+        };
+        let tbl_ref = unsafe { &*table.ptr };
         let count = tbl_ref.NumEntries as usize;
         let rows = unsafe { core::slice::from_raw_parts(tbl_ref.Table.as_ptr(), count) };
 

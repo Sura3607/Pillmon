@@ -1,12 +1,14 @@
-use core::mem::size_of;
+use core::ffi::c_void;
+use core::mem::{size_of, transmute};
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{s, w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
@@ -15,21 +17,62 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, MOD_ALT,
     MOD_NOREPEAT, MOD_WIN, TME_LEAVE, TRACKMOUSEEVENT, VK_OEM_6, VK_SPACE,
 };
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA,
-    IDC_ARROW, IDC_SIZEALL, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_CREATE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
+    LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
+    GWLP_USERDATA, IDC_ARROW, IDC_SIZEALL, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_CREATE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
+
+const QUNS_BUSY: i32 = 2;
+const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
+const QUNS_PRESENTATION_MODE: i32 = 4;
+
+type FnSHQueryUserNotificationState = unsafe extern "system" fn(*mut i32) -> i32;
+
+static FN_SH_QUERY_STATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+fn sh_query_user_notification_state_fn() -> Option<FnSHQueryUserNotificationState> {
+    let mut ptr = FN_SH_QUERY_STATE.load(Ordering::Acquire);
+    if ptr.is_null() {
+        unsafe {
+            let hmod = LoadLibraryW(w!("shell32.dll")).ok()?;
+            let p = GetProcAddress(hmod, s!("SHQueryUserNotificationState"))?;
+            ptr = p as *mut c_void;
+            FN_SH_QUERY_STATE.store(ptr, Ordering::Release);
+        }
+    }
+    unsafe {
+        Some(transmute::<*mut c_void, FnSHQueryUserNotificationState>(
+            ptr,
+        ))
+    }
+}
+
+#[inline]
+fn eq_ascii_u16(a: &[u16], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(&u, &c)| u == c as u16)
+}
+
+fn is_shell_desktop_window(hwnd: HWND) -> bool {
+    let mut class_buf = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) } as usize;
+    if len == 0 {
+        return false;
+    }
+    let name = &class_buf[..len];
+    eq_ascii_u16(name, b"Progman")
+        || eq_ascii_u16(name, b"WorkerW")
+        || eq_ascii_u16(name, b"Shell_TrayWnd")
+        || eq_ascii_u16(name, b"Shell_SecondaryTrayWnd")
+}
 
 use crate::metrics::media::{MediaAction, MediaBridge, WM_APP_MEDIA_UPDATED};
 use crate::metrics::{SystemMetrics, SystemSnapshot};
@@ -43,8 +86,9 @@ use crate::modules::{hit_test, PanelModule};
 
 use super::canvas::{Canvas, Fonts, RectPx, Rgba};
 use super::layout::{
-    compute_window_pos, find_snap_target, is_on_same_monitor_as_hwnd, primary_monitor_center,
-    scale_px, AnchorPosition, PillConfig,
+    compute_pos_in_rect, find_snap_target, is_on_same_monitor_as_hwnd, monitor_full_rect_for_hwnd,
+    monitor_work_area_for_point, primary_monitor_center, scale_px, AnchorPosition, MonitorBounds,
+    PillConfig,
 };
 use super::win32_raii::OwnedMenu;
 
@@ -133,6 +177,7 @@ struct AppState {
     dpi: u32,
     anchor: AnchorPosition,
     monitor_pt: POINT,
+    cached_work_area: Option<MonitorBounds>,
     vertical_on_sides: bool,
     locked: bool,
     canvas: Canvas,
@@ -192,8 +237,9 @@ impl AppState {
         } else {
             (COLLAPSED_W, COLLAPSED_H)
         };
-        let (init_x, init_y) = compute_window_pos(
-            monitor_pt,
+        let (init_work, _) = monitor_work_area_for_point(monitor_pt);
+        let (init_x, init_y) = compute_pos_in_rect(
+            init_work,
             cfg.anchor,
             scale_px(init_logical.0, dpi),
             scale_px(init_logical.1, dpi),
@@ -234,6 +280,7 @@ impl AppState {
             dpi,
             anchor: cfg.anchor,
             monitor_pt,
+            cached_work_area: Some(init_work),
             vertical_on_sides: cfg.vertical_on_sides,
             locked: cfg.locked,
             canvas: Canvas::new(),
@@ -265,6 +312,15 @@ impl AppState {
             snap_from: (init_x, init_y),
             snap_to: (init_x, init_y),
         }
+    }
+
+    fn work_area(&mut self) -> MonitorBounds {
+        if let Some(work) = self.cached_work_area {
+            return work;
+        }
+        let (work, _) = monitor_work_area_for_point(self.monitor_pt);
+        self.cached_work_area = Some(work);
+        work
     }
 
     fn save_config(&self) {
@@ -349,19 +405,40 @@ impl AppState {
     }
 
     fn is_fullscreen_busy(&self) -> bool {
-        let state = unsafe { SHQueryUserNotificationState() };
-        let busy = match state {
-            Ok(s) => matches!(
-                s,
-                QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
-            ),
-            Err(_) => false,
-        };
-        if !busy {
+        // Pure user32.dll pre-filter: only lazy-load shell32.dll when a real
+        // foreground window on this monitor actually covers the full monitor rect.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() || fg == self.hwnd {
             return false;
         }
-        let fg = unsafe { GetForegroundWindow() };
-        is_on_same_monitor_as_hwnd(self.hwnd, fg)
+        if !is_on_same_monitor_as_hwnd(self.hwnd, fg) || is_shell_desktop_window(fg) {
+            return false;
+        }
+        let mut fg_rc = RECT::default();
+        if unsafe { GetWindowRect(fg, &mut fg_rc) }.is_err() {
+            return false;
+        }
+        let Some(mon) = monitor_full_rect_for_hwnd(fg) else {
+            return false;
+        };
+        let covers_monitor = fg_rc.left <= mon.left
+            && fg_rc.top <= mon.top
+            && fg_rc.right >= mon.right
+            && fg_rc.bottom >= mon.bottom;
+        if !covers_monitor {
+            return false;
+        }
+        let Some(query_state) = sh_query_user_notification_state_fn() else {
+            return false;
+        };
+        let mut state: i32 = 0;
+        if unsafe { query_state(&mut state) } < 0 {
+            return false;
+        }
+        matches!(
+            state,
+            QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+        )
     }
 
     fn is_cursor_inside(&self) -> bool {
@@ -682,7 +759,10 @@ impl AppState {
         if self.hidden_fullscreen || self.hidden_manual {
             return;
         }
-        self.fonts.ensure_dpi(self.dpi);
+        if self.fonts.dpi != self.dpi {
+            self.canvas.reset_font_cache();
+            self.fonts.ensure_dpi(self.dpi);
+        }
         let (w, h) = self.current_size_px();
         let (alloc_w, alloc_h) = if self.state == PanelState::Collapsed || self.dragging {
             (w, h)
@@ -758,7 +838,8 @@ impl AppState {
         let (wx, wy) = if self.dragging || self.snapping {
             self.float_pos
         } else {
-            compute_window_pos(self.monitor_pt, self.anchor, w, h, self.dpi)
+            let work = self.work_area();
+            compute_pos_in_rect(work, self.anchor, w, h, self.dpi)
         };
         self.canvas.present(self.hwnd, wx, wy);
     }
@@ -814,6 +895,7 @@ impl AppState {
             self.progress = 0.0;
             self.state = PanelState::Collapsed;
             self.modules[self.active_idx].on_collapse();
+            self.canvas.reset_font_cache();
             self.fonts.drop_expanded();
             let (w, h) = self.current_size_px();
             self.canvas.shrink_to(w, h);
@@ -891,9 +973,11 @@ impl AppState {
             self.begin_collapse(true);
         }
         self.anchor = new_anchor;
+        self.cached_work_area = None;
         self.save_config();
         let (nw, nh) = self.current_size_px();
-        let dest = compute_window_pos(self.monitor_pt, self.anchor, nw, nh, self.dpi);
+        let work = self.work_area();
+        let dest = compute_pos_in_rect(work, self.anchor, nw, nh, self.dpi);
         self.start_snap_glide(cur_origin, dest);
         self.render();
     }
@@ -932,10 +1016,12 @@ impl AppState {
         };
         let (new_mon_pt, _) = find_snap_target(cur, (dw, dh), side_px, self.dpi);
         self.monitor_pt = new_mon_pt;
+        self.cached_work_area = None;
         self.save_config();
 
         let (nw, nh) = self.current_size_px();
-        let dest = compute_window_pos(self.monitor_pt, self.anchor, nw, nh, self.dpi);
+        let work = self.work_area();
+        let dest = compute_pos_in_rect(work, self.anchor, nw, nh, self.dpi);
         self.start_snap_glide(cur_origin, dest);
         self.render();
     }
@@ -963,10 +1049,12 @@ impl AppState {
             find_snap_target(self.last_drag_cursor, (dw, dh), side_px, self.dpi);
         self.monitor_pt = new_mon_pt;
         self.anchor = new_anchor;
+        self.cached_work_area = None;
         self.save_config();
 
         let (nw, nh) = self.current_size_px();
-        let dest = compute_window_pos(self.monitor_pt, self.anchor, nw, nh, self.dpi);
+        let work = self.work_area();
+        let dest = compute_pos_in_rect(work, self.anchor, nw, nh, self.dpi);
         let old_cx = self.float_pos.0 + dw / 2;
         let old_cy = self.float_pos.1 + dh / 2;
         let glide_from = (old_cx - nw / 2, old_cy - nh / 2);
@@ -1071,7 +1159,14 @@ impl AppState {
                 let next = self.metrics.sample();
                 self.snapshot = next;
 
-                if prev != next || focus_changed {
+                let needs_render = if self.state == PanelState::Collapsed {
+                    (prev.cpu_pct, prev.ram_pct, prev.gpu_pct)
+                        != (next.cpu_pct, next.ram_pct, next.gpu_pct)
+                        || focus_changed
+                } else {
+                    prev != next || focus_changed
+                };
+                if needs_render {
                     self.render();
                 }
             }
@@ -1122,6 +1217,7 @@ impl AppState {
                             self.progress = 0.0;
                             self.state = PanelState::Collapsed;
                             self.modules[self.active_idx].on_collapse();
+                            self.canvas.reset_font_cache();
                             self.fonts.drop_expanded();
                             unsafe {
                                 let _ = KillTimer(self.hwnd, TIMER_ANIM);
@@ -1616,6 +1712,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            state.cached_work_area = None;
             if new_dpi > 0 {
                 state.dpi = new_dpi;
                 state.render();
@@ -1623,6 +1720,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
+            state.cached_work_area = None;
             let new_dpi = GetDpiForWindow(hwnd);
             if new_dpi > 0 && new_dpi != state.dpi {
                 state.dpi = new_dpi;

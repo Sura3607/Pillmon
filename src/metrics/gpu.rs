@@ -10,6 +10,8 @@ use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 const MAX_ENUM_ADAPTERS: usize = 16;
 const MAX_TRACKED_ADAPTERS: usize = 4;
 const MAX_TRACKED_NODES: usize = 32;
+const DORMANT_SWEEP_INTERVAL: u32 = 4;
+const IDLE_BEFORE_DORMANT_TICKS: u8 = 2;
 
 const KMTQAITYPE_ADAPTERTYPE: u32 = 15;
 const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
@@ -89,7 +91,9 @@ impl Drop for OwnedD3dAdapter {
 struct AdapterTrack {
     luid: LUID,
     node_count: u32,
+    active_mask: u32,
     prev_running: [i64; MAX_TRACKED_NODES],
+    idle_ticks: [u8; MAX_TRACKED_NODES],
 }
 
 impl Default for AdapterTrack {
@@ -97,7 +101,9 @@ impl Default for AdapterTrack {
         Self {
             luid: LUID::default(),
             node_count: 0,
+            active_mask: u32::MAX,
             prev_running: [0; MAX_TRACKED_NODES],
+            idle_ticks: [0; MAX_TRACKED_NODES],
         }
     }
 }
@@ -108,6 +114,8 @@ pub struct GpuReader {
     adapters: [AdapterTrack; MAX_TRACKED_ADAPTERS],
     adapter_count: usize,
     prev_time_100ns: u64,
+    last_sweep_time_100ns: u64,
+    sample_tick: u32,
     query_stats_fn: Option<FnQueryStatistics>,
 }
 
@@ -119,10 +127,13 @@ impl GpuReader {
     }
 
     pub fn new() -> Self {
+        let now = Self::now_100ns();
         let mut reader = Self {
             adapters: [AdapterTrack::default(); MAX_TRACKED_ADAPTERS],
             adapter_count: 0,
-            prev_time_100ns: Self::now_100ns(),
+            prev_time_100ns: now,
+            last_sweep_time_100ns: now,
+            sample_tick: 0,
             query_stats_fn: None,
         };
 
@@ -245,7 +256,9 @@ impl GpuReader {
             let mut track = AdapterTrack {
                 luid: info.adapter_luid,
                 node_count,
+                active_mask: u32::MAX,
                 prev_running: [0; MAX_TRACKED_NODES],
+                idle_ticks: [0; MAX_TRACKED_NODES],
             };
 
             for node_id in 0..node_count {
@@ -266,7 +279,9 @@ impl GpuReader {
             reader.adapter_count += 1;
         }
 
-        reader.prev_time_100ns = Self::now_100ns();
+        let now = Self::now_100ns();
+        reader.prev_time_100ns = now;
+        reader.last_sweep_time_100ns = now;
         reader
     }
 
@@ -280,12 +295,19 @@ impl GpuReader {
 
         let now = Self::now_100ns();
         let elapsed = now.saturating_sub(self.prev_time_100ns);
+        let sweep_elapsed = now.saturating_sub(self.last_sweep_time_100ns);
         self.prev_time_100ns = now;
         if elapsed == 0 {
             return 0;
         }
 
-        let mut max_util = 0.0f64;
+        let sweep_all = self.sample_tick.is_multiple_of(DORMANT_SWEEP_INTERVAL);
+        self.sample_tick = self.sample_tick.wrapping_add(1);
+        if sweep_all {
+            self.last_sweep_time_100ns = now;
+        }
+
+        let mut max_util: u64 = 0;
         // Hoist 808-byte query struct outside loops to avoid zero-filling up to 64x/sec.
         let mut q = D3dkmtQueryStatistics {
             type_: D3DKMT_QUERYSTATISTICS_NODE,
@@ -298,6 +320,12 @@ impl GpuReader {
 
         for adapter in &mut self.adapters[..self.adapter_count] {
             for node_id in 0..adapter.node_count {
+                let bit = 1u32 << node_id;
+                let was_active = (adapter.active_mask & bit) != 0;
+                if !sweep_all && !was_active {
+                    continue;
+                }
+
                 q.adapter_luid = adapter.luid;
                 q.query_node_id = node_id;
                 q.query_result[0] = 0;
@@ -305,20 +333,35 @@ impl GpuReader {
                     continue;
                 }
                 let running = q.query_result[0] as i64;
-                let prev = adapter.prev_running[node_id as usize];
-                adapter.prev_running[node_id as usize] = running;
+                let idx = node_id as usize;
+                let prev = adapter.prev_running[idx];
+                adapter.prev_running[idx] = running;
 
                 let delta = running.saturating_sub(prev);
                 if delta > 0 {
-                    let util = (delta as f64 / elapsed as f64) * 100.0;
+                    adapter.active_mask |= bit;
+                    adapter.idle_ticks[idx] = 0;
+                    let d = delta as u64;
+                    let denom = (if was_active { elapsed } else { sweep_elapsed }).max(1);
+                    let util = if d >= denom {
+                        100
+                    } else {
+                        (d.saturating_mul(100) + denom / 2) / denom
+                    };
                     if util > max_util {
                         max_util = util;
+                    }
+                } else {
+                    let idle = adapter.idle_ticks[idx].saturating_add(1);
+                    adapter.idle_ticks[idx] = idle;
+                    if idle >= IDLE_BEFORE_DORMANT_TICKS {
+                        adapter.active_mask &= !bit;
                     }
                 }
             }
         }
 
-        max_util.round().clamp(0.0, 100.0) as u8
+        max_util.min(100) as u8
     }
 }
 
