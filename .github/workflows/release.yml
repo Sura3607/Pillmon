@@ -1,0 +1,230 @@
+name: Release (Manual CD)
+
+# CD is intentionally manual-only for now.
+# To enable automatic releases on version tags later, uncomment the block below:
+#   push:
+#     tags:
+#       - 'v*.*.*'
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.1.2)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as prerelease'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create GitHub Release as draft'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build, Verify & Publish Release
+    runs-on: windows-latest
+    timeout-minutes: 25
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      zip_sha256: ${{ steps.stage.outputs.zip_sha256 }}
+
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "${{ github.ref_name }}"
+          }
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Invalid tag '$tag'. Expected format vX.Y.Z (e.g. v0.1.2)."
+          }
+          $version = $matches[1]
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+
+      - name: Checkout repository at tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Ensure MinGW tools (windres, objdump) are on PATH
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\msys64\ucrt64\bin",
+            "C:\msys64\mingw64\bin",
+            "C:\mingw64\bin"
+          )
+          $found = $candidates | Where-Object { Test-Path (Join-Path $_ "windres.exe") } | Select-Object -First 1
+          if (-not $found) {
+            throw "Could not find windres.exe in any expected MinGW directory."
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $found
+          $env:PATH = "$found;$env:PATH"
+          windres --version | Select-Object -First 1
+          objdump --version | Select-Object -First 1
+
+      - name: Install Rust toolchain (GNU)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts (release GNU)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-gnu
+
+      - name: Verify formatting, lint, tests & build
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings
+          cargo test --target x86_64-pc-windows-gnu --release --locked
+          cargo build --target x86_64-pc-windows-gnu --release --locked
+
+      - name: Exclude workspace from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE
+          } catch {
+            Write-Warning "Could not add Defender exclusion: $_"
+          }
+
+      - name: Run 3-tier Performance Gate (with tag sync check)
+        shell: pwsh
+        run: .\scripts\perf-gate.ps1 -ExePath ".\target\x86_64-pc-windows-gnu\release\pillmon.exe" -ExpectedTag "${{ steps.meta.outputs.tag }}" -StopExisting
+
+      - name: Stage release artifacts & SHA-256 checksums
+        id: stage
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $dist = "dist"
+          $pkg = "staging"
+          New-Item -ItemType Directory -Force -Path $dist, $pkg | Out-Null
+
+          $srcExe = "target\x86_64-pc-windows-gnu\release\pillmon.exe"
+          $outExe = "$dist\pillmon-$tag-x86_64-windows.exe"
+          $outZip = "$dist\pillmon-$tag-x86_64-windows.zip"
+
+          Copy-Item $srcExe $outExe -Force
+          Copy-Item $srcExe "$pkg\pillmon.exe" -Force
+          Copy-Item "README.md", "LICENSE" $pkg -Force
+          Compress-Archive -Path "$pkg\*" -DestinationPath $outZip -Force
+
+          $exeHash = (Get-FileHash -Path $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Path $outZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = @(
+            "$exeHash  $(Split-Path -Leaf $outExe)",
+            "$zipHash  $(Split-Path -Leaf $outZip)"
+          )
+          $sums | Set-Content -Path "$dist\SHA256SUMS.txt" -Encoding ASCII
+
+          $notesPath = "releases\$tag.md"
+          $hasNotes = Test-Path $notesPath
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_sha256=$zipHash"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "has_notes=$hasNotes"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "notes_path=$notesPath"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/pillmon-*.exe
+            dist/pillmon-*.zip
+
+      - name: Publish GitHub Release (with release notes file)
+        if: steps.stage.outputs.has_notes == 'True'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: pillmon ${{ steps.meta.outputs.tag }}
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease }}
+          body_path: ${{ steps.stage.outputs.notes_path }}
+          files: dist/*
+
+      - name: Publish GitHub Release (auto-generated notes)
+        if: steps.stage.outputs.has_notes != 'True'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: pillmon ${{ steps.meta.outputs.tag }}
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: dist/*
+
+  # Inactive stub: enable by removing `if: false`, setting your Scoop bucket repo,
+  # and adding repository secret SCOOP_BUCKET_PAT.
+  publish-scoop:
+    name: Update Scoop Bucket (Inactive)
+    needs: release
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Scoop bucket
+        uses: actions/checkout@v4
+        with:
+          repository: Sura3607/scoop-bucket
+          token: ${{ secrets.SCOOP_BUCKET_PAT }}
+
+      - name: Update manifest
+        env:
+          NEW_VERSION: ${{ needs.release.outputs.version }}
+          NEW_TAG: ${{ needs.release.outputs.tag }}
+          NEW_HASH: ${{ needs.release.outputs.zip_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          path = "bucket/pillmon.json"
+          with open(path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+          v = os.environ["NEW_VERSION"]
+          tag = os.environ["NEW_TAG"]
+          h = os.environ["NEW_HASH"]
+          data["version"] = v
+          data["architecture"]["64bit"]["url"] = f"https://github.com/Sura3607/Pillmon/releases/download/{tag}/pillmon-{tag}-x86_64-windows.zip"
+          data["architecture"]["64bit"]["hash"] = h
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=4)
+          PY
+
+      - name: Commit and push Scoop manifest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add bucket/pillmon.json
+          git commit -m "pillmon: update to ${{ needs.release.outputs.version }}"
+          git push
+
+  # Inactive stub: enable by removing `if: false`, publishing the initial WinGet
+  # manifest to microsoft/winget-pkgs, and adding repository secret WINGET_PAT.
+  publish-winget:
+    name: Update WinGet Manifest (Inactive)
+    needs: release
+    if: false
+    runs-on: windows-latest
+    steps:
+      - name: Publish WinGet update
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: Sura3607.Pillmon
+          version: ${{ needs.release.outputs.version }}
+          token: ${{ secrets.WINGET_PAT }}

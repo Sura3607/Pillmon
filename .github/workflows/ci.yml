@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci-gnu:
+    name: Build, Test & Perf Gate (GNU)
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure MinGW tools (windres, objdump) are on PATH
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\msys64\ucrt64\bin",
+            "C:\msys64\mingw64\bin",
+            "C:\mingw64\bin"
+          )
+          $found = $candidates | Where-Object { Test-Path (Join-Path $_ "windres.exe") } | Select-Object -First 1
+          if (-not $found) {
+            throw "Could not find windres.exe in any expected MinGW directory."
+          }
+          Write-Host "Using MinGW bin: $found"
+          Add-Content -Path $env:GITHUB_PATH -Value $found
+          $env:PATH = "$found;$env:PATH"
+          windres --version | Select-Object -First 1
+          objdump --version | Select-Object -First 1
+
+      - name: Install Rust toolchain (GNU)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts (GNU)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: gnu
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings
+
+      - name: Run unit tests (release)
+        run: cargo test --target x86_64-pc-windows-gnu --release --locked -- --nocapture
+
+      - name: Build release binary
+        run: cargo build --target x86_64-pc-windows-gnu --release --locked
+
+      - name: Exclude workspace from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE
+          } catch {
+            Write-Warning "Could not add Defender exclusion: $_"
+          }
+
+      - name: Run 3-tier Performance Gate
+        shell: pwsh
+        run: .\scripts\perf-gate.ps1 -ExePath ".\target\x86_64-pc-windows-gnu\release\pillmon.exe" -StopExisting
+
+  check-msvc:
+    name: Compile & Test Check (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment (rc.exe)
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts (MSVC)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: msvc
+
+      - name: Compile and run unit tests (MSVC)
+        run: cargo test --target x86_64-pc-windows-msvc --locked

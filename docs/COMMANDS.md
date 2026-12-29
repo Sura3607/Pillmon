@@ -73,3 +73,27 @@ $p = Get-Process -Name pillmon -ErrorAction Stop | Select-Object -First 1; $c0 =
 **Target thresholds:**
 - `PrivateWS(MB)` **`< 5 MB`** (ideal `2–4 MB`; current `v0.1.0` measures **`0.33 MB`**)
 - `AvgCPU(%)` **`< 0.3%`** while collapsed and idle (current `v0.1.0` measures **`0.03%`**)
+
+## 6. Local Performance Gate & CI/CD
+
+Run the same 3-tier Performance Gate used in CI (static binary/import/dependency/version checks + 5s warmup + 15s live soak):
+
+```powershell
+# Full static + runtime gate (stops any already-running pillmon instance first)
+.\scripts\perf-gate.ps1 -StopExisting
+
+# Instant static-only check (no process launch)
+.\scripts\perf-gate.ps1 -SkipRuntime
+```
+
+Optional tag check (used by release builds):
+
+```powershell
+.\scripts\perf-gate.ps1 -ExpectedTag v0.1.2 -StopExisting
+```
+
+**GitHub Actions workflows:**
+- **`.github/workflows/ci.yml`** (**active**): Runs on push/PR to `main` and manual dispatch.
+  - `ci-gnu`: `cargo fmt`, `clippy -D warnings`, `cargo test --release --locked`, `cargo build --release --locked`, and `scripts/perf-gate.ps1` (posts results table to GitHub Step Summary and fails on regression).
+  - `check-msvc`: Compiles and runs unit tests on `x86_64-pc-windows-msvc` (with `ilammy/msvc-dev-cmd` providing `rc.exe`).
+- **`.github/workflows/release.yml`** (**manual-only**, `workflow_dispatch`): Not triggered on tag push yet (uncomment the `push.tags` block in the file to activate). Builds `.exe`, portable `.zip`, `SHA256SUMS.txt`, Sigstore build provenance attestation, and publishes a GitHub Release using `releases/vX.Y.Z.md` when present. Includes inactive `if: false` stubs for Scoop and WinGet.
