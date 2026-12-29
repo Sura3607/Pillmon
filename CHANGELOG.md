@@ -1,6 +1,6 @@
 # Changelog — `pillmon`
 
-> **Quy ước:** `CHANGELOG.md` chỉ giữ **danh mục tóm tắt & liên kết**. Nội dung release note đầy đủ của từng phiên bản được tách riêng thành từng file trong thư mục [`releases/`](./releases/). Hướng dẫn chính thức duy nhất nằm tại [README.md](./README.md).
+> **Quy ước:** `CHANGELOG.md` chỉ giữ **danh mục tóm tắt & liên kết**. Nội dung release note đầy đủ của từng phiên bản được tách riêng thành từng file trong thư mục [`releases/`](./releases/). Trang giới thiệu: [README.md](./README.md) · Hướng dẫn chính thức: [docs/GUIDE.md](./docs/GUIDE.md).
 
 ## [Unreleased]
 

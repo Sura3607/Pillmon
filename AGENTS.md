@@ -49,5 +49,8 @@ strip = true
 panic = "abort"
 ```
 
-- **Kiểm chứng hiệu năng:** mọi thay đổi lớn đều phải build bản `--release` và đo lại **Private Working Set** + **CPU idle** thực tế bằng các lệnh trong [COMMANDS.md](./COMMANDS.md) để đảm bảo không vượt ngưỡng (`< 5 MB` RAM, `< 0.3%` CPU idle).
-- **Cập nhật tài liệu mỗi phiên bản:** luôn cập nhật trực tiếp **1 file hướng dẫn chính thức duy nhất** [README.md](./README.md), tạo file release note chi tiết mới `releases/vX.Y.Z.md`, và thêm 1 dòng tóm tắt kèm link vào danh mục [CHANGELOG.md](./CHANGELOG.md).
+- **Kiểm chứng hiệu năng:** mọi thay đổi lớn đều phải build bản `--release` và đo lại **Private Working Set** + **CPU idle** thực tế bằng các lệnh trong [docs/COMMANDS.md](./docs/COMMANDS.md) để đảm bảo không vượt ngưỡng (`< 5 MB` RAM, `< 0.3%` CPU idle).
+- **Cập nhật tài liệu mỗi phiên bản:**
+  - [README.md](./README.md) là **trang giới thiệu (landing page)** trên GitHub (badges, ảnh demo trong `assets/`, Quick Start).
+  - [docs/GUIDE.md](./docs/GUIDE.md) là **1 file hướng dẫn chính thức duy nhất** (luôn cập nhật trực tiếp theo bản mới nhất).
+  - Tạo file release note chi tiết mới `releases/vX.Y.Z.md`, và thêm 1 dòng tóm tắt kèm link vào danh mục [CHANGELOG.md](./CHANGELOG.md).
